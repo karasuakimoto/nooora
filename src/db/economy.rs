@@ -58,24 +58,40 @@ pub async fn create_trade(
     if user_a == user_b {
         return Err(BotError::user_message("you cannot trade with yourself"));
     }
-    let mut tx = db::begin_serializable(pool).await?;
-    gate_pair(&mut tx, user_a, user_b, gate).await?;
-    let id = trade_id();
-    sqlx::query(
-        r#"
-        INSERT INTO trades (trade_id, user_a, user_b, channel_id)
-        VALUES ($1, $2, $3, $4)
-        "#,
-    )
-    .bind(&id)
-    .bind(user_a)
-    .bind(user_b)
-    .bind(channel_id)
-    .execute(&mut *tx)
-    .await?;
-    let row = load_trade_tx(&mut tx, &id).await?;
-    tx.commit().await?;
-    Ok(row)
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        gate_pair(&mut tx, user_a, user_b, gate).await?;
+        let id = trade_id();
+        sqlx::query(
+            r#"
+            INSERT INTO trades (trade_id, user_a, user_b, channel_id)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(&id)
+        .bind(user_a)
+        .bind(user_b)
+        .bind(channel_id)
+        .execute(&mut *tx)
+        .await?;
+        let row = load_trade_tx(&mut tx, &id).await?;
+        tx.commit().await?;
+        Ok(row)
+    })
+    .await
+}
+
+pub async fn assert_open_participant(
+    pool: &PgPool,
+    trade_id: &str,
+    user_id: i64,
+) -> Result<(), BotError> {
+    let trade = load_trade(pool, trade_id)
+        .await?
+        .ok_or_else(|| BotError::user_message("that trade no longer exists"))?;
+    ensure_open(&trade)?;
+    side_of(&trade, user_id)?;
+    Ok(())
 }
 
 pub async fn set_message(pool: &PgPool, trade_id: &str, message_id: i64) -> Result<(), BotError> {
@@ -104,43 +120,46 @@ pub async fn add_cards(
     if card_uids.is_empty() {
         return Err(BotError::user_message("name at least one card uid"));
     }
-    let mut tx = db::begin_serializable(pool).await?;
-    let trade = lock_trade(&mut tx, trade_id).await?;
-    ensure_open(&trade)?;
-    let side = side_of(&trade, user_id)?;
-    let mut cards = cards_of(&trade, side);
-    for uid in card_uids {
-        if !cards.iter().any(|existing| existing == uid) {
-            cards.push(uid.clone());
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        let trade = lock_trade(&mut tx, trade_id).await?;
+        ensure_open(&trade)?;
+        let side = side_of(&trade, user_id)?;
+        let mut cards = cards_of(&trade, side);
+        for uid in card_uids {
+            if !cards.iter().any(|existing| existing == uid) {
+                cards.push(uid.clone());
+            }
         }
-    }
-    if cards.len() > 8 {
-        return Err(BotError::user_message("a trade offer can hold at most 8 cards"));
-    }
-    for uid in card_uids {
-        let held = sqlx::query(
-            r#"
-            UPDATE card_instances
-            SET hold_kind = 'trade', hold_ref = $3
-            WHERE card_uid = $1 AND owner_id = $2 AND hold_kind IS NULL
-            "#,
-        )
-        .bind(uid)
-        .bind(user_id)
-        .bind(trade_id)
-        .execute(&mut *tx)
-        .await?;
-        if held.rows_affected() == 0 && !already_held_by_trade(&mut tx, uid, user_id, trade_id).await?
-        {
-            return Err(BotError::user_message(format!(
-                "`{uid}` is not yours, or it is already in a listing or another trade"
-            )));
+        if cards.len() > 8 {
+            return Err(BotError::user_message("a trade offer can hold at most 8 cards"));
         }
-    }
-    save_offer(&mut tx, &trade, side, &cards, gold_of(&trade, side)).await?;
-    let row = load_trade_tx(&mut tx, trade_id).await?;
-    tx.commit().await?;
-    Ok(row)
+        for uid in card_uids {
+            let held = sqlx::query(
+                r#"
+                UPDATE card_instances
+                SET hold_kind = 'trade', hold_ref = $3
+                WHERE card_uid = $1 AND owner_id = $2 AND hold_kind IS NULL
+                "#,
+            )
+            .bind(uid)
+            .bind(user_id)
+            .bind(trade_id)
+            .execute(&mut *tx)
+            .await?;
+            if held.rows_affected() == 0 && !already_held_by_trade(&mut tx, uid, user_id, trade_id).await?
+            {
+                return Err(BotError::user_message(format!(
+                    "`{uid}` is not yours, or it is already in a listing or another trade"
+                )));
+            }
+        }
+        save_offer(&mut tx, &trade, side, &cards, gold_of(&trade, side)).await?;
+        let row = load_trade_tx(&mut tx, trade_id).await?;
+        tx.commit().await?;
+        Ok(row)
+    })
+    .await
 }
 
 pub async fn remove_card(
@@ -149,21 +168,24 @@ pub async fn remove_card(
     user_id: i64,
     card_uid: &str,
 ) -> Result<TradeRow, BotError> {
-    let mut tx = db::begin_serializable(pool).await?;
-    let trade = lock_trade(&mut tx, trade_id).await?;
-    ensure_open(&trade)?;
-    let side = side_of(&trade, user_id)?;
-    let mut cards = cards_of(&trade, side);
-    let before = cards.len();
-    cards.retain(|uid| uid != card_uid);
-    if cards.len() == before {
-        return Err(BotError::user_message("that card is not in your offer"));
-    }
-    release_hold(&mut tx, card_uid, trade_id).await?;
-    save_offer(&mut tx, &trade, side, &cards, gold_of(&trade, side)).await?;
-    let row = load_trade_tx(&mut tx, trade_id).await?;
-    tx.commit().await?;
-    Ok(row)
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        let trade = lock_trade(&mut tx, trade_id).await?;
+        ensure_open(&trade)?;
+        let side = side_of(&trade, user_id)?;
+        let mut cards = cards_of(&trade, side);
+        let before = cards.len();
+        cards.retain(|uid| uid != card_uid);
+        if cards.len() == before {
+            return Err(BotError::user_message("that card is not in your offer"));
+        }
+        release_hold(&mut tx, card_uid, trade_id).await?;
+        save_offer(&mut tx, &trade, side, &cards, gold_of(&trade, side)).await?;
+        let row = load_trade_tx(&mut tx, trade_id).await?;
+        tx.commit().await?;
+        Ok(row)
+    })
+    .await
 }
 
 pub async fn set_gold(
@@ -175,21 +197,24 @@ pub async fn set_gold(
     if gold < 0 {
         return Err(BotError::user_message("Gold offers cannot be negative"));
     }
-    let mut tx = db::begin_serializable(pool).await?;
-    let trade = lock_trade(&mut tx, trade_id).await?;
-    ensure_open(&trade)?;
-    let side = side_of(&trade, user_id)?;
-    let user = users::lock_user(&mut tx, user_id).await?;
-    if user.gold < gold {
-        return Err(BotError::user_message(format!(
-            "you have {} Gold, which is short of {gold}",
-            user.gold
-        )));
-    }
-    save_offer(&mut tx, &trade, side, &cards_of(&trade, side), gold).await?;
-    let row = load_trade_tx(&mut tx, trade_id).await?;
-    tx.commit().await?;
-    Ok(row)
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        let trade = lock_trade(&mut tx, trade_id).await?;
+        ensure_open(&trade)?;
+        let side = side_of(&trade, user_id)?;
+        let user = users::lock_user(&mut tx, user_id).await?;
+        if user.gold < gold {
+            return Err(BotError::user_message(format!(
+                "you have {} Gold, which is short of {gold}",
+                user.gold
+            )));
+        }
+        save_offer(&mut tx, &trade, side, &cards_of(&trade, side), gold).await?;
+        let row = load_trade_tx(&mut tx, trade_id).await?;
+        tx.commit().await?;
+        Ok(row)
+    })
+    .await
 }
 
 pub async fn lock_side(
@@ -230,48 +255,51 @@ pub async fn confirm(
     user_id: i64,
     gate: i32,
 ) -> Result<ConfirmOutcome, BotError> {
-    let mut tx = db::begin_serializable(pool).await?;
-    let trade = lock_trade(&mut tx, trade_id).await?;
-    ensure_open(&trade)?;
-    let side = side_of(&trade, user_id)?;
-    if !trade.lock_a || !trade.lock_b {
-        return Err(BotError::user_message(
-            "both players have to lock their offers before either can confirm",
-        ));
-    }
-    let (confirm_a, confirm_b) = match side {
-        Side::A => (true, trade.confirm_b),
-        Side::B => (trade.confirm_a, true),
-    };
-    if confirm_a && confirm_b {
-        execute_trade(&mut tx, &trade, gate).await?;
-        sqlx::query(
-            "UPDATE trades SET confirm_a = true, confirm_b = true, status = 'completed', updated_at = now() WHERE trade_id = $1",
-        )
-        .bind(trade_id)
-        .execute(&mut *tx)
-        .await?;
-        let row = load_trade_tx(&mut tx, trade_id).await?;
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        let trade = lock_trade(&mut tx, trade_id).await?;
+        ensure_open(&trade)?;
+        let side = side_of(&trade, user_id)?;
+        if !trade.lock_a || !trade.lock_b {
+            return Err(BotError::user_message(
+                "both players have to lock their offers before either can confirm",
+            ));
+        }
+        let (confirm_a, confirm_b) = match side {
+            Side::A => (true, trade.confirm_b),
+            Side::B => (trade.confirm_a, true),
+        };
+        if confirm_a && confirm_b {
+            execute_trade(&mut tx, &trade, gate).await?;
+            sqlx::query(
+                "UPDATE trades SET confirm_a = true, confirm_b = true, status = 'completed', updated_at = now() WHERE trade_id = $1",
+            )
+            .bind(trade_id)
+            .execute(&mut *tx)
+            .await?;
+            let row = load_trade_tx(&mut tx, trade_id).await?;
+            tx.commit().await?;
+            let _ = row;
+            return Ok(ConfirmOutcome::Completed);
+        }
+        match side {
+            Side::A => {
+                sqlx::query("UPDATE trades SET confirm_a = true, updated_at = now() WHERE trade_id = $1")
+                    .bind(trade_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Side::B => {
+                sqlx::query("UPDATE trades SET confirm_b = true, updated_at = now() WHERE trade_id = $1")
+                    .bind(trade_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         tx.commit().await?;
-        let _ = row;
-        return Ok(ConfirmOutcome::Completed);
-    }
-    match side {
-        Side::A => {
-            sqlx::query("UPDATE trades SET confirm_a = true, updated_at = now() WHERE trade_id = $1")
-                .bind(trade_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        Side::B => {
-            sqlx::query("UPDATE trades SET confirm_b = true, updated_at = now() WHERE trade_id = $1")
-                .bind(trade_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(ConfirmOutcome::LockedIn)
+        Ok(ConfirmOutcome::LockedIn)
+    })
+    .await
 }
 
 pub async fn cancel(pool: &PgPool, trade_id: &str, user_id: i64) -> Result<TradeRow, BotError> {
@@ -308,53 +336,56 @@ pub async fn gift(
     if uids.len() > 15 {
         return Err(BotError::user_message("you can gift at most 15 cards at once"));
     }
-    let mut tx = db::begin_serializable(pool).await?;
-    gate_pair(&mut tx, sender, receiver, gate).await?;
-    let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
-        r#"
-        SELECT card_uid, owner_id, hold_kind
-        FROM card_instances
-        WHERE card_uid = ANY($1)
-        ORDER BY card_uid
-        FOR UPDATE
-        "#,
-    )
-    .bind(&uids)
-    .fetch_all(&mut *tx)
-    .await?;
-    if rows.len() != uids.len() {
-        return Err(BotError::user_message("one or more card uids do not exist"));
-    }
-    for (uid, owner, hold) in &rows {
-        if *owner != sender {
-            return Err(BotError::user_message(format!("`{uid}` is not yours")));
-        }
-        if hold.is_some() {
-            return Err(BotError::user_message(format!(
-                "`{uid}` is locked in a trade or market listing"
-            )));
-        }
-    }
-    sqlx::query("UPDATE card_instances SET owner_id = $1 WHERE card_uid = ANY($2)")
-        .bind(receiver)
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        gate_pair(&mut tx, sender, receiver, gate).await?;
+        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT card_uid, owner_id, hold_kind
+            FROM card_instances
+            WHERE card_uid = ANY($1)
+            ORDER BY card_uid
+            FOR UPDATE
+            "#,
+        )
         .bind(&uids)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-    db::write_audit(
-        &mut tx,
-        &AuditEvent {
-            tx_id: db::new_tx_id(),
-            kind: "gift",
-            sender_id: Some(sender),
-            receiver_id: Some(receiver),
-            cards: uids.clone(),
-            gold_delta: 0,
-            metadata: serde_json::json!({}),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(uids)
+        if rows.len() != uids.len() {
+            return Err(BotError::user_message("one or more card uids do not exist"));
+        }
+        for (uid, owner, hold) in &rows {
+            if *owner != sender {
+                return Err(BotError::user_message(format!("`{uid}` is not yours")));
+            }
+            if hold.is_some() {
+                return Err(BotError::user_message(format!(
+                    "`{uid}` is locked in a trade or market listing"
+                )));
+            }
+        }
+        sqlx::query("UPDATE card_instances SET owner_id = $1 WHERE card_uid = ANY($2)")
+            .bind(receiver)
+            .bind(&uids)
+            .execute(&mut *tx)
+            .await?;
+        db::write_audit(
+            &mut tx,
+            &AuditEvent {
+                tx_id: db::new_tx_id(),
+                kind: "gift",
+                sender_id: Some(sender),
+                receiver_id: Some(receiver),
+                cards: uids.clone(),
+                gold_delta: 0,
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(uids.clone())
+    })
+    .await
 }
 
 pub async fn market_page(pool: &PgPool, page: i64) -> Result<(Vec<ListingRow>, i64), BotError> {
@@ -392,52 +423,218 @@ pub async fn list_card(
     if price <= 0 {
         return Err(BotError::user_message("the price has to be at least 1 Gold"));
     }
-    let mut tx = db::begin_serializable(pool).await?;
-    db::assert_gate(&mut tx, seller, gate).await?;
-    let listing_id: i64 = sqlx::query_scalar(
-        r#"
-        INSERT INTO market_listings (seller_id, kind, card_uid, price_gold)
-        VALUES ($1, 'card', $2, $3)
-        RETURNING listing_id
-        "#,
-    )
-    .bind(seller)
-    .bind(card_uid)
-    .bind(price)
-    .fetch_one(&mut *tx)
-    .await?;
-    let held = sqlx::query(
-        r#"
-        UPDATE card_instances
-        SET hold_kind = 'market', hold_ref = $3
-        WHERE card_uid = $1 AND owner_id = $2 AND hold_kind IS NULL
-        "#,
-    )
-    .bind(card_uid)
-    .bind(seller)
-    .bind(listing_id.to_string())
-    .execute(&mut *tx)
-    .await?;
-    if held.rows_affected() == 0 {
-        return Err(BotError::user_message(
-            "that card is not yours, or it is already listed or in a trade",
-        ));
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        db::assert_gate(&mut tx, seller, gate).await?;
+        let listing_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO market_listings (seller_id, kind, card_uid, price_gold)
+            VALUES ($1, 'card', $2, $3)
+            RETURNING listing_id
+            "#,
+        )
+        .bind(seller)
+        .bind(card_uid)
+        .bind(price)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let sqlx::Error::Database(db) = &err {
+                if db.constraint() == Some("market_one_active_card_idx") {
+                    return BotError::user_message("that card already has an active listing");
+                }
+            }
+            BotError::from(err)
+        })?;
+        let held = sqlx::query(
+            r#"
+            UPDATE card_instances
+            SET hold_kind = 'market', hold_ref = $3
+            WHERE card_uid = $1 AND owner_id = $2 AND hold_kind IS NULL
+            "#,
+        )
+        .bind(card_uid)
+        .bind(seller)
+        .bind(listing_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if held.rows_affected() == 0 {
+            return Err(BotError::user_message(
+                "that card is not yours, or it is already listed or in a trade",
+            ));
+        }
+        db::write_audit(
+            &mut tx,
+            &AuditEvent {
+                tx_id: db::new_tx_id(),
+                kind: "list",
+                sender_id: Some(seller),
+                receiver_id: None,
+                cards: vec![card_uid.to_string()],
+                gold_delta: price,
+                metadata: serde_json::json!({ "listing_id": listing_id, "kind": "card" }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(listing_id)
+    })
+    .await
+}
+
+pub async fn list_cosmetic(
+    pool: &PgPool,
+    seller: i64,
+    cosmetic_id: &str,
+    price: i64,
+    gate: i32,
+) -> Result<i64, BotError> {
+    if price <= 0 {
+        return Err(BotError::user_message("the price has to be at least 1 Gold"));
     }
-    db::write_audit(
-        &mut tx,
-        &AuditEvent {
-            tx_id: db::new_tx_id(),
-            kind: "list",
-            sender_id: Some(seller),
-            receiver_id: None,
-            cards: vec![card_uid.to_string()],
-            gold_delta: price,
-            metadata: serde_json::json!({ "listing_id": listing_id }),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(listing_id)
+    let cosmetic_id = cosmetic_id.trim();
+    if cosmetic_id.is_empty() {
+        return Err(BotError::user_message("enter a cosmetic id and a Gold price"));
+    }
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        db::assert_gate(&mut tx, seller, gate).await?;
+        let owns: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM user_cosmetics WHERE user_id = $1 AND cosmetic_id = $2)",
+        )
+        .bind(seller)
+        .bind(cosmetic_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !owns {
+            return Err(BotError::user_message(format!(
+                "you do not own cosmetic `{cosmetic_id}`"
+            )));
+        }
+        let listing_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO market_listings (seller_id, kind, cosmetic_id, price_gold)
+            VALUES ($1, 'cosmetic', $2, $3)
+            RETURNING listing_id
+            "#,
+        )
+        .bind(seller)
+        .bind(cosmetic_id)
+        .bind(price)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let sqlx::Error::Database(db) = &err {
+                if db.constraint() == Some("market_one_active_cosmetic_idx") {
+                    return BotError::user_message("you already have an active listing for that cosmetic");
+                }
+            }
+            BotError::from(err)
+        })?;
+        db::write_audit(
+            &mut tx,
+            &AuditEvent {
+                tx_id: db::new_tx_id(),
+                kind: "list",
+                sender_id: Some(seller),
+                receiver_id: None,
+                cards: Vec::new(),
+                gold_delta: price,
+                metadata: serde_json::json!({
+                    "listing_id": listing_id,
+                    "kind": "cosmetic",
+                    "cosmetic_id": cosmetic_id
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(listing_id)
+    })
+    .await
+}
+
+pub async fn cancel_listing(
+    pool: &PgPool,
+    seller: i64,
+    listing_id: i64,
+) -> Result<ListingRow, BotError> {
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        let listing: Option<(i64, String, Option<String>, Option<String>, i64, String)> =
+            sqlx::query_as(
+                r#"
+                SELECT seller_id, kind, card_uid, cosmetic_id, price_gold, status
+                FROM market_listings
+                WHERE listing_id = $1
+                FOR UPDATE
+                "#,
+            )
+            .bind(listing_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some((owner, kind, card_uid, cosmetic_id, price, status)) = listing else {
+            return Err(BotError::user_message("that listing does not exist"));
+        };
+        if owner != seller {
+            return Err(BotError::user_message("you can only cancel your own listings"));
+        }
+        if status != "active" {
+            return Err(BotError::user_message("that listing is no longer active"));
+        }
+        let mut cards = Vec::new();
+        if kind == "card" {
+            if let Some(uid) = &card_uid {
+                sqlx::query(
+                    r#"
+                    UPDATE card_instances
+                    SET hold_kind = NULL, hold_ref = NULL
+                    WHERE card_uid = $1 AND owner_id = $2 AND hold_kind = 'market' AND hold_ref = $3
+                    "#,
+                )
+                .bind(uid)
+                .bind(seller)
+                .bind(listing_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                cards.push(uid.clone());
+            }
+        }
+        sqlx::query(
+            "UPDATE market_listings SET status = 'cancelled' WHERE listing_id = $1",
+        )
+        .bind(listing_id)
+        .execute(&mut *tx)
+        .await?;
+        db::write_audit(
+            &mut tx,
+            &AuditEvent {
+                tx_id: db::new_tx_id(),
+                kind: "market_cancel",
+                sender_id: Some(seller),
+                receiver_id: None,
+                cards,
+                gold_delta: 0,
+                metadata: serde_json::json!({
+                    "listing_id": listing_id,
+                    "kind": kind,
+                    "cosmetic_id": cosmetic_id
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ListingRow {
+            listing_id,
+            seller_id: owner,
+            kind,
+            card_uid,
+            cosmetic_id,
+            price_gold: price,
+            label: None,
+        })
+    })
+    .await
 }
 
 pub async fn buy_listing(
@@ -446,115 +643,118 @@ pub async fn buy_listing(
     listing_id: i64,
     gate: i32,
 ) -> Result<ListingRow, BotError> {
-    let mut tx = db::begin_serializable(pool).await?;
-    let listing: Option<(i64, String, Option<String>, Option<String>, i64, String)> = sqlx::query_as(
-        r#"
-        SELECT seller_id, kind, card_uid, cosmetic_id, price_gold, status
-        FROM market_listings
-        WHERE listing_id = $1
-        FOR UPDATE
-        "#,
-    )
-    .bind(listing_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((seller, kind, card_uid, cosmetic_id, price, status)) = listing else {
-        return Err(BotError::user_message("that listing does not exist"));
-    };
-    if status != "active" {
-        return Err(BotError::user_message("that listing is no longer active"));
-    }
-    if seller == buyer {
-        return Err(BotError::user_message("you cannot buy your own listing"));
-    }
-    gate_pair(&mut tx, buyer, seller, gate).await?;
-    pay(&mut tx, buyer, seller, price).await?;
-    let mut cards = Vec::new();
-    if kind == "card" {
-        let uid = card_uid.clone().unwrap_or_default();
-        let moved = sqlx::query(
+    db::retry_serializable(|| async {
+        let mut tx = db::begin_serializable(pool).await?;
+        let listing: Option<(i64, String, Option<String>, Option<String>, i64, String)> = sqlx::query_as(
             r#"
-            UPDATE card_instances
-            SET owner_id = $1, hold_kind = NULL, hold_ref = NULL
-            WHERE card_uid = $2 AND owner_id = $3 AND hold_kind = 'market' AND hold_ref = $4
+            SELECT seller_id, kind, card_uid, cosmetic_id, price_gold, status
+            FROM market_listings
+            WHERE listing_id = $1
+            FOR UPDATE
             "#,
         )
-        .bind(buyer)
-        .bind(&uid)
-        .bind(seller)
-        .bind(listing_id.to_string())
-        .execute(&mut *tx)
+        .bind(listing_id)
+        .fetch_optional(&mut *tx)
         .await?;
-        if moved.rows_affected() != 1 {
-            return Err(BotError::user_message("the listed card is no longer available"));
+        let Some((seller, kind, card_uid, cosmetic_id, price, status)) = listing else {
+            return Err(BotError::user_message("that listing does not exist"));
+        };
+        if status != "active" {
+            return Err(BotError::user_message("that listing is no longer active"));
         }
-        cards.push(uid);
-    } else {
-        let cosmetic = cosmetic_id.clone().unwrap_or_default();
-        let already: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM user_cosmetics WHERE user_id = $1 AND cosmetic_id = $2)",
-        )
-        .bind(buyer)
-        .bind(&cosmetic)
-        .fetch_one(&mut *tx)
-        .await?;
-        if already {
-            return Err(BotError::user_message("you already own that cosmetic"));
+        if seller == buyer {
+            return Err(BotError::user_message("you cannot buy your own listing"));
         }
-        let removed = sqlx::query(
-            "DELETE FROM user_cosmetics WHERE user_id = $1 AND cosmetic_id = $2",
-        )
-        .bind(seller)
-        .bind(&cosmetic)
-        .execute(&mut *tx)
-        .await?;
-        if removed.rows_affected() != 1 {
-            return Err(BotError::user_message("the seller no longer has that cosmetic"));
-        }
-        sqlx::query("INSERT INTO user_cosmetics (user_id, cosmetic_id) VALUES ($1, $2)")
+        gate_pair(&mut tx, buyer, seller, gate).await?;
+        pay(&mut tx, buyer, seller, price).await?;
+        let mut cards = Vec::new();
+        if kind == "card" {
+            let uid = card_uid.clone().unwrap_or_default();
+            let moved = sqlx::query(
+                r#"
+                UPDATE card_instances
+                SET owner_id = $1, hold_kind = NULL, hold_ref = NULL
+                WHERE card_uid = $2 AND owner_id = $3 AND hold_kind = 'market' AND hold_ref = $4
+                "#,
+            )
             .bind(buyer)
+            .bind(&uid)
+            .bind(seller)
+            .bind(listing_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if moved.rows_affected() != 1 {
+                return Err(BotError::user_message("the listed card is no longer available"));
+            }
+            cards.push(uid);
+        } else {
+            let cosmetic = cosmetic_id.clone().unwrap_or_default();
+            let already: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM user_cosmetics WHERE user_id = $1 AND cosmetic_id = $2)",
+            )
+            .bind(buyer)
+            .bind(&cosmetic)
+            .fetch_one(&mut *tx)
+            .await?;
+            if already {
+                return Err(BotError::user_message("you already own that cosmetic"));
+            }
+            let removed = sqlx::query(
+                "DELETE FROM user_cosmetics WHERE user_id = $1 AND cosmetic_id = $2",
+            )
+            .bind(seller)
             .bind(&cosmetic)
             .execute(&mut *tx)
             .await?;
-    }
-    sqlx::query(
-        r#"
-        UPDATE market_listings
-        SET status = 'sold', buyer_id = $2, sold_at = now()
-        WHERE listing_id = $1
-        "#,
-    )
-    .bind(listing_id)
-    .bind(buyer)
-    .execute(&mut *tx)
-    .await?;
-    db::write_audit(
-        &mut tx,
-        &AuditEvent {
-            tx_id: db::new_tx_id(),
-            kind: "market_sale",
-            sender_id: Some(seller),
-            receiver_id: Some(buyer),
-            cards,
-            gold_delta: price,
-            metadata: serde_json::json!({
-                "listing_id": listing_id,
-                "kind": kind,
-                "cosmetic_id": cosmetic_id
-            }),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(ListingRow {
-        listing_id,
-        seller_id: seller,
-        kind,
-        card_uid,
-        cosmetic_id,
-        price_gold: price,
-        label: None,
+            if removed.rows_affected() != 1 {
+                return Err(BotError::user_message("the seller no longer has that cosmetic"));
+            }
+            sqlx::query("INSERT INTO user_cosmetics (user_id, cosmetic_id) VALUES ($1, $2)")
+                .bind(buyer)
+                .bind(&cosmetic)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            r#"
+            UPDATE market_listings
+            SET status = 'sold', buyer_id = $2, sold_at = now()
+            WHERE listing_id = $1
+            "#,
+        )
+        .bind(listing_id)
+        .bind(buyer)
+        .execute(&mut *tx)
+        .await?;
+        db::write_audit(
+            &mut tx,
+            &AuditEvent {
+                tx_id: db::new_tx_id(),
+                kind: "market_sale",
+                sender_id: Some(seller),
+                receiver_id: Some(buyer),
+                cards,
+                gold_delta: price,
+                metadata: serde_json::json!({
+                    "listing_id": listing_id,
+                    "kind": kind,
+                    "cosmetic_id": cosmetic_id
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ListingRow {
+            listing_id,
+            seller_id: seller,
+            kind,
+            card_uid,
+            cosmetic_id,
+            price_gold: price,
+            label: None,
+        })
     })
+    .await
 }
 
 async fn execute_trade(

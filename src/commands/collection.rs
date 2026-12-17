@@ -63,14 +63,125 @@ pub async fn inventory_reply(
     let mut components = vec![nav_row(owner, page, pages)];
     if !items.is_empty() {
         components.push(select_row(owner, page, &items));
-        components.push(row(vec![
-            button(format!("album:{owner}:create"), "New album", ButtonStyle::Secondary),
-            button(format!("album:{owner}:add"), "Add to album", ButtonStyle::Secondary),
-        ]));
     }
+    if !albums.is_empty() {
+        components.push(album_select_row(owner, &albums));
+    }
+    let mut album_buttons = vec![button(
+        format!("album:{owner}:create"),
+        "New album",
+        ButtonStyle::Secondary,
+    )];
+    if !items.is_empty() && !albums.is_empty() {
+        album_buttons.push(button(
+            format!("album:{owner}:add"),
+            "Add to album",
+            ButtonStyle::Secondary,
+        ));
+    }
+    components.push(row(album_buttons));
     Ok(ui::View::new(ui::embed(
         format!("Cards {}/{}", page + 1, pages.max(1)),
         format!("{}\n\n{} owned", lines.join("\n"), total),
+    ))
+    .components(components))
+}
+
+pub async fn cosmetics_reply(
+    state: &AppState,
+    owner: i64,
+    page: i64,
+) -> Result<ui::View, BotError> {
+    let (items, total) = cards::user_cosmetics(&state.db, owner, page).await?;
+    let total_pages = ((total.max(1) + cards::COSMETICS_PAGE_SIZE - 1) / cards::COSMETICS_PAGE_SIZE).max(1);
+    let page = page.clamp(0, total_pages.saturating_sub(1));
+    let body = if items.is_empty() {
+        "You do not own any cosmetics yet. Complete quests that award boxes to roll cosmetics."
+            .to_string()
+    } else {
+        items
+            .iter()
+            .map(|c| format!("`{}` · {} · {} ({})", c.cosmetic_id, c.kind, c.name, c.rarity))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let nav = row(vec![
+        button(
+            format!("coslist:{owner}:{}", page.saturating_sub(1)),
+            "Prev",
+            ButtonStyle::Secondary,
+        )
+        .disabled(page <= 0),
+        button(
+            format!("coslist:{owner}:{}", page + 1),
+            "Next",
+            ButtonStyle::Secondary,
+        )
+        .disabled(page + 1 >= total_pages),
+        button(format!("hub:{owner}:cards"), "Back to cards", ButtonStyle::Primary),
+    ]);
+    Ok(ui::View::new(ui::embed(
+        format!("Cosmetics {}/{}", page + 1, total_pages),
+        format!("{body}\n\n{total} owned"),
+    ))
+    .components(vec![nav]))
+}
+
+pub async fn album_reply(
+    state: &AppState,
+    owner: i64,
+    album_id: i64,
+) -> Result<ui::View, BotError> {
+    let (name, items) = cards::album_detail(&state.db, owner, album_id).await?;
+    let body = if items.is_empty() {
+        "This album is empty. Use **Add card** to place cards here.".to_string()
+    } else {
+        items
+            .iter()
+            .enumerate()
+            .map(|(idx, card)| {
+                format!(
+                    "{}. `{}` {} · {} · #{}",
+                    idx + 1,
+                    card.card_uid,
+                    card.character_name,
+                    card.series_id,
+                    card.print_number
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut components = Vec::new();
+    if !items.is_empty() {
+        components.push(select_row(owner, 0, &items));
+    }
+    let mut actions = vec![button(
+        format!("album:{owner}:addone:{album_id}"),
+        "Add card",
+        ButtonStyle::Primary,
+    )];
+    if !items.is_empty() {
+        actions.push(button(
+            format!("album:{owner}:rem:{album_id}"),
+            "Remove card",
+            ButtonStyle::Secondary,
+        ));
+    }
+    actions.push(button(
+        format!("album:{owner}:del:{album_id}"),
+        "Delete album",
+        ButtonStyle::Danger,
+    ));
+    actions.push(button(
+        format!("hub:{owner}:cards"),
+        "Back to cards",
+        ButtonStyle::Secondary,
+    ));
+    components.push(row(actions));
+    Ok(ui::View::new(ui::embed(
+        format!("Album #{album_id} · {name}"),
+        format!("{body}\n\n{} card(s)", items.len()),
     ))
     .components(components))
 }
@@ -114,11 +225,19 @@ pub async fn inspect_reply(
             button(format!("cos:{viewer}:{}:style", card.card_uid), "Text", ButtonStyle::Secondary),
         ]));
     }
-    rows.push(row(vec![button(
+    let mut nav = vec![button(
         format!("hub:{viewer}:cards"),
         "Back to cards",
         ButtonStyle::Secondary,
-    )]));
+    )];
+    if card.owner_id == viewer {
+        nav.push(button(
+            format!("coslist:{viewer}:0"),
+            "My cosmetics",
+            ButtonStyle::Secondary,
+        ));
+    }
+    rows.push(row(nav));
     Ok(ui::View::new(
         ui::embed(format!("Card {}", card.card_uid), description).image("attachment://card.png"),
     )
@@ -161,6 +280,7 @@ pub async fn apply_field(
     }
     let mut cosmetics = card.cosmetics.0.clone();
     let cleared = value.trim() == "-" || value.trim().is_empty();
+    let bump_quest = should_bump_cosmetic_quest(field, value);
     match field {
         "frame" => cosmetics.frame_id = if cleared { None } else { Some(value.trim().to_string()) },
         "filter" => cosmetics.filter_id = if cleared { None } else { Some(value.trim().to_string()) },
@@ -184,8 +304,16 @@ pub async fn apply_field(
         }
         _ => return Err(BotError::user_message("unknown cosmetic field")),
     }
-    cards::update_cosmetics(&state.db, owner, card_uid, cosmetics.clone()).await?;
+    cards::update_cosmetics(&state.db, owner, card_uid, cosmetics.clone(), bump_quest).await?;
     Ok(cosmetics)
+}
+
+pub fn should_bump_cosmetic_quest(field: &str, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return false;
+    }
+    matches!(field, "frame" | "filter" | "effect" | "font")
 }
 
 fn nav_row(owner: i64, page: i64, pages: i64) -> CreateActionRow {
@@ -194,8 +322,30 @@ fn nav_row(owner: i64, page: i64, pages: i64) -> CreateActionRow {
             .disabled(page <= 0),
         button(format!("hub:{owner}:cards:{}", page + 1), "Next", ButtonStyle::Secondary)
             .disabled(page + 1 >= pages),
+        button(format!("coslist:{owner}:0"), "Cosmetics", ButtonStyle::Secondary),
         button(format!("hub:{owner}:home"), "Menu", ButtonStyle::Primary),
     ])
+}
+
+fn album_select_row(owner: i64, albums: &[cards::AlbumRow]) -> CreateActionRow {
+    let options = albums
+        .iter()
+        .take(25)
+        .map(|album| {
+            CreateSelectMenuOption::new(
+                ui::trunc(&format!("{} ({} cards)", album.name, album.cards), 100),
+                album.album_id.to_string(),
+            )
+            .description(format!("Album #{}", album.album_id))
+        })
+        .collect();
+    CreateActionRow::SelectMenu(
+        CreateSelectMenu::new(
+            format!("albsel:{owner}"),
+            CreateSelectMenuKind::String { options },
+        )
+        .placeholder("Open an album"),
+    )
 }
 
 fn select_row(owner: i64, page: i64, items: &[OwnedCard]) -> CreateActionRow {
@@ -220,6 +370,22 @@ fn select_row(owner: i64, page: i64, items: &[OwnedCard]) -> CreateActionRow {
 
 fn pages(total: i64) -> i64 {
     ((total.max(1) + cards::PAGE_SIZE - 1) / cards::PAGE_SIZE).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cosmetic_quest_only_bumps_for_non_empty_cosmetic_application() {
+        assert!(should_bump_cosmetic_quest("frame", "frame_1"));
+        assert!(should_bump_cosmetic_quest("filter", "filter_2"));
+        assert!(should_bump_cosmetic_quest("effect", "effect_3d_3"));
+        assert!(should_bump_cosmetic_quest("font", "font_4"));
+        assert!(!should_bump_cosmetic_quest("frame", "-"));
+        assert!(!should_bump_cosmetic_quest("frame", "   "));
+        assert!(!should_bump_cosmetic_quest("style", "#ffcc00 black"));
+    }
 }
 
 

@@ -136,6 +136,7 @@ pub async fn set_series(
         &ctx.data().db,
         guild_id,
         &series_id,
+        ctx.data().config.series_boost,
         chrono::Duration::seconds(ctx.data().config.series_change_cooldown.as_secs() as i64),
     )
     .await?;

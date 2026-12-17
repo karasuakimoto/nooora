@@ -1,8 +1,10 @@
+use std::time::{Duration, Instant};
+
 use poise::serenity_prelude::{
-    ButtonStyle, ComponentInteraction, ComponentInteractionDataKind, CreateActionRow,
+    ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind, CreateActionRow,
     CreateInputText, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, CreateModal, EditInteractionResponse, InputTextStyle,
-    Interaction, ModalInteraction,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditInteractionResponse,
+    InputTextStyle, Interaction, ModalInteraction,
 };
 use poise::FrameworkContext;
 
@@ -12,6 +14,8 @@ use crate::error::BotError;
 use crate::ids::{parse_card_list, snowflake_i64};
 use crate::state::{AppState, CupTicket};
 use crate::ui::{self, button};
+
+const CUP_QUEUE_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub async fn on_interaction(
     ctx: FrameworkContext<'_, AppState, BotError>,
@@ -40,15 +44,29 @@ async fn on_component(
         ["hub", owner, action] => hub_action(ctx, interaction, owner, action, "0").await,
         ["hub", owner, action, arg] => hub_action(ctx, interaction, owner, action, arg).await,
         ["invsel", owner, _] => inspect_selected(ctx, interaction, owner).await,
+        ["albsel", owner] => album_selected(ctx, interaction, owner).await,
+        ["coslist", owner, page] => {
+            let owner_id = owned(interaction, owner)?;
+            let page: i64 = page.parse().unwrap_or(0);
+            let reply = collection::cosmetics_reply(state, owner_id, page).await?;
+            update_view(ctx, interaction, reply).await
+        }
         ["trade", trade_id, action] => trade_action(ctx, interaction, trade_id, action).await,
         ["quest", owner, action] => quest_action(ctx, interaction, owner, action, None).await,
         ["quest", owner, "claim", quest_id] => {
             quest_action(ctx, interaction, owner, "claim", Some(quest_id)).await
         }
-        ["mkt", owner, action] => market_action(ctx, interaction, owner, action, None).await,
-        ["mkt", owner, action, arg] => market_action(ctx, interaction, owner, action, Some(arg)).await,
+        ["mkt", owner, action] => market_action(ctx, interaction, owner, action, None, 0).await,
+        ["mkt", owner, action, arg] => {
+            market_action(ctx, interaction, owner, action, Some(arg), 0).await
+        }
+        ["mkt", owner, action, arg, page] => {
+            let page: i64 = page.parse().unwrap_or(0);
+            market_action(ctx, interaction, owner, action, Some(arg), page).await
+        }
         ["admin", owner, action] => admin_action(ctx, interaction, owner, action).await,
         ["cup", owner, "join"] => cup_join(ctx, interaction, owner).await,
+        ["cup", owner, "leave"] => cup_leave(ctx, interaction, owner).await,
         ["event", owner, "claim"] => event_claim(ctx, interaction, owner).await,
         ["album", owner, "add"] => {
             owned(interaction, owner)?;
@@ -62,6 +80,41 @@ async fn on_component(
                 "pair",
             )
             .await
+        }
+        ["album", owner, "addone", album_id] => {
+            owned(interaction, owner)?;
+            modal(
+                ctx,
+                interaction,
+                &format!("m:albumadd:{owner}:{album_id}"),
+                "Add card to album",
+                "Card uid",
+                "Ab12Cd34",
+                "card_uid",
+            )
+            .await
+        }
+        ["album", owner, "rem", album_id] => {
+            owned(interaction, owner)?;
+            modal(
+                ctx,
+                interaction,
+                &format!("m:albumrem:{owner}:{album_id}"),
+                "Remove card from album",
+                "Card uid",
+                "Ab12Cd34",
+                "card_uid",
+            )
+            .await
+        }
+        ["album", owner, "del", album_id] => {
+            let owner_id = owned(interaction, owner)?;
+            let album_id: i64 = album_id.parse().unwrap_or(0);
+            cards::delete_album(&state.db, owner_id, album_id).await?;
+            let reply = collection::inventory_reply(state, owner_id, 0)
+                .await?
+                .content(format!("Deleted album #{album_id}."));
+            update_view(ctx, interaction, reply).await
         }
         ["album", owner, "create"] => {
             owned(interaction, owner)?;
@@ -143,6 +196,31 @@ async fn on_modal(
             let listing = econ::list_card(&state.db, owner_id, &uid, price, state.config.trade_gate).await?;
             modal_embed(ctx, modal, "Listed", &format!("Listing `{listing}` is up for {price} Gold.")).await
         }
+        ["m", "listcos", owner] => {
+            let owner_id = owned_id(modal.user.id.get(), owner)?;
+            let mut fields = value.split_whitespace();
+            let cosmetic_id = fields.next().unwrap_or("").to_string();
+            let price: i64 = fields
+                .next()
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| BotError::user_message("price must be a whole number of Gold"))?;
+            let listing = econ::list_cosmetic(
+                &state.db,
+                owner_id,
+                &cosmetic_id,
+                price,
+                state.config.trade_gate,
+            )
+            .await?;
+            modal_embed(
+                ctx,
+                modal,
+                "Listed",
+                &format!("Cosmetic listing `{listing}` is up for {price} Gold."),
+            )
+            .await
+        }
         ["m", "tadd", trade_id, user] => {
             let user_id = owned_id(modal.user.id.get(), user)?;
             let row = econ::add_cards(&state.db, trade_id, user_id, &parse_card_list(&value)).await?;
@@ -185,6 +263,7 @@ async fn on_modal(
                 &state.db,
                 guild_id,
                 &value,
+                state.config.series_boost,
                 chrono::Duration::seconds(state.config.series_change_cooldown.as_secs() as i64),
             )
             .await?;
@@ -221,7 +300,31 @@ async fn on_modal(
             let owner_id = owned_id(modal.user.id.get(), owner)?;
             let album_id: i64 = album.parse().unwrap_or(0);
             cards::add_to_album(&state.db, owner_id, album_id, value.trim()).await?;
-            modal_embed(ctx, modal, "Album", "Card added.").await
+            let reply = collection::album_reply(state, owner_id, album_id)
+                .await?
+                .content(format!("Added `{}` to album #{album_id}.", value.trim()));
+            modal
+                .create_response(
+                    ctx.serenity_context,
+                    CreateInteractionResponse::UpdateMessage(reply.into_update()),
+                )
+                .await?;
+            Ok(())
+        }
+        ["m", "albumrem", owner, album] => {
+            let owner_id = owned_id(modal.user.id.get(), owner)?;
+            let album_id: i64 = album.parse().unwrap_or(0);
+            cards::remove_from_album(&state.db, owner_id, album_id, value.trim()).await?;
+            let reply = collection::album_reply(state, owner_id, album_id)
+                .await?
+                .content(format!("Removed `{}` from album #{album_id}.", value.trim()));
+            modal
+                .create_response(
+                    ctx.serenity_context,
+                    CreateInteractionResponse::UpdateMessage(reply.into_update()),
+                )
+                .await?;
+            Ok(())
         }
         _ => Ok(()),
     };
@@ -299,21 +402,45 @@ async fn hub_action(
         }
         "drop" => {
             ephemeral_text(ctx, interaction, "Drawing three cards...").await?;
-            let guild_id = interaction.guild_id.map(|id| id.get() as i64);
-            drop::post_to_channel(
+            let guild_id = interaction
+                .guild_id
+                .map(|id| snowflake_i64(id.get()))
+                .transpose()?;
+            match drop::post_to_channel(
                 state,
                 &ctx.serenity_context.http,
                 interaction.channel_id,
                 guild_id,
                 owner_id,
             )
-            .await?;
-            let _ = interaction
-                .edit_response(
-                    ctx.serenity_context,
-                    EditInteractionResponse::new().content("Drop posted in this channel."),
-                )
-                .await;
+            .await
+            {
+                Ok(()) => {
+                    let _ = interaction
+                        .edit_response(
+                            ctx.serenity_context,
+                            EditInteractionResponse::new().content("Drop posted in this channel."),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    if !err.is_user_facing() {
+                        tracing::error!(error = %err, "hub drop failed");
+                    }
+                    let embed = if err.is_user_facing() {
+                        err.user_embed()
+                    } else {
+                        BotError::user_message("That drop failed. The details are in the bot log.")
+                            .user_embed()
+                    };
+                    let _ = interaction
+                        .edit_response(
+                            ctx.serenity_context,
+                            EditInteractionResponse::new().content("").embed(embed),
+                        )
+                        .await;
+                }
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -399,6 +526,23 @@ async fn inspect_selected(
     update_view(ctx, interaction, reply).await
 }
 
+async fn album_selected(
+    ctx: FrameworkContext<'_, AppState, BotError>,
+    interaction: &ComponentInteraction,
+    owner: &str,
+) -> Result<(), BotError> {
+    let owner_id = owned(interaction, owner)?;
+    let ComponentInteractionDataKind::StringSelect { values } = &interaction.data.kind else {
+        return Ok(());
+    };
+    let Some(raw) = values.first() else {
+        return Ok(());
+    };
+    let album_id: i64 = raw.parse().unwrap_or(0);
+    let reply = collection::album_reply(ctx.user_data, owner_id, album_id).await?;
+    update_view(ctx, interaction, reply).await
+}
+
 async fn trade_action(
     ctx: FrameworkContext<'_, AppState, BotError>,
     interaction: &ComponentInteraction,
@@ -411,9 +555,18 @@ async fn trade_action(
     let lock = state.lock_trade(trade_id).await;
     let _guard = lock.lock().await;
     match action {
-        "add" => modal(ctx, interaction, &format!("m:tadd:{trade_id}:{user}"), "Add cards", "Card uids", "uid1, uid2", "cards").await,
-        "remove" => modal(ctx, interaction, &format!("m:trem:{trade_id}:{user}"), "Remove a card", "Card uid", "uid", "card").await,
-        "gold" => modal(ctx, interaction, &format!("m:tgold:{trade_id}:{user}"), "Offer Gold", "Amount", "0", "gold").await,
+        "add" => {
+            econ::assert_open_participant(&state.db, trade_id, user_id).await?;
+            modal(ctx, interaction, &format!("m:tadd:{trade_id}:{user}"), "Add cards", "Card uids", "uid1, uid2", "cards").await
+        }
+        "remove" => {
+            econ::assert_open_participant(&state.db, trade_id, user_id).await?;
+            modal(ctx, interaction, &format!("m:trem:{trade_id}:{user}"), "Remove a card", "Card uid", "uid", "card").await
+        }
+        "gold" => {
+            econ::assert_open_participant(&state.db, trade_id, user_id).await?;
+            modal(ctx, interaction, &format!("m:tgold:{trade_id}:{user}"), "Offer Gold", "Amount", "0", "gold").await
+        }
         "lock" => {
             let row = econ::lock_side(&state.db, trade_id, user_id).await?;
             update_embed(ctx, interaction, economy::trade_embed(&row), economy::trade_rows(&row)).await
@@ -461,6 +614,7 @@ async fn market_action(
     owner: &str,
     action: &str,
     arg: Option<&str>,
+    page: i64,
 ) -> Result<(), BotError> {
     let state = ctx.user_data;
     let owner_id = owned(interaction, owner)?;
@@ -468,15 +622,27 @@ async fn market_action(
         "list" => {
             modal(ctx, interaction, &format!("m:list:{owner_id}"), "List a card", "Uid and price", "Ab12Cd34 250", "offer").await
         }
+        "listcos" => {
+            modal(ctx, interaction, &format!("m:listcos:{owner_id}"), "List a cosmetic", "Cosmetic id and price", "frame_1 120", "offer").await
+        }
         "buy" => {
             let listing_id: i64 = arg.unwrap_or("0").parse().unwrap_or(0);
             let bought = econ::buy_listing(&state.db, owner_id, listing_id, state.config.trade_gate).await?;
-            ephemeral_text(
-                ctx,
-                interaction,
-                &format!("Bought listing #{} for {} Gold.", bought.listing_id, bought.price_gold),
-            )
-            .await
+            let reply = economy::market_reply(state, owner_id, page)
+                .await?
+                .content(format!(
+                    "Bought listing #{} for {} Gold.",
+                    bought.listing_id, bought.price_gold
+                ));
+            update_view(ctx, interaction, reply).await
+        }
+        "cancel" => {
+            let listing_id: i64 = arg.unwrap_or("0").parse().unwrap_or(0);
+            let cancelled = econ::cancel_listing(&state.db, owner_id, listing_id).await?;
+            let reply = economy::market_reply(state, owner_id, page)
+                .await?
+                .content(format!("Cancelled listing #{}.", cancelled.listing_id));
+            update_view(ctx, interaction, reply).await
         }
         _ => Ok(()),
     }
@@ -494,7 +660,8 @@ async fn admin_action(
     }
     let guild_id = interaction
         .guild_id
-        .map(|id| id.get() as i64)
+        .map(|id| snowflake_i64(id.get()))
+        .transpose()?
         .ok_or_else(|| BotError::user_message("use this in a server"))?;
     match action {
         "series" | "set" => {
@@ -527,6 +694,11 @@ async fn admin_action(
     }
 }
 
+fn prune_cup_queue(queue: &mut std::collections::VecDeque<CupTicket>) {
+    let now = Instant::now();
+    queue.retain(|ticket| now.duration_since(ticket.queued_at) <= CUP_QUEUE_TTL);
+}
+
 async fn cup_board(
     ctx: FrameworkContext<'_, AppState, BotError>,
     interaction: &ComponentInteraction,
@@ -534,6 +706,11 @@ async fn cup_board(
 ) -> Result<(), BotError> {
     let rows = cup::leaderboard(&ctx.user_data.db).await?;
     let mine = cup::stats(&ctx.user_data.db, owner).await?;
+    let (in_queue, waiting) = {
+        let mut queue = ctx.user_data.cup.lock().await;
+        prune_cup_queue(&mut queue);
+        (queue.iter().any(|t| t.user_id == owner), queue.len())
+    };
     let board = if rows.is_empty() {
         "No matches yet.".to_string()
     } else {
@@ -552,21 +729,42 @@ async fn cup_board(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let embed = ui::embed("Nooora Cup", board).field(
-        "You",
-        format!("rating {} · {}W/{}L", mine.rating, mine.wins, mine.losses),
-        false,
-    );
+    let embed = ui::embed("Nooora Cup", board)
+        .field(
+            "You",
+            format!("rating {} · {}W/{}L", mine.rating, mine.wins, mine.losses),
+            false,
+        )
+        .field("Queue", format!("{waiting} waiting"), true);
+    let queue_btn = if in_queue {
+        button(format!("cup:{owner}:leave"), "Leave queue", ButtonStyle::Danger)
+    } else {
+        button(format!("cup:{owner}:join"), "Join queue", ButtonStyle::Success)
+    };
     update_embed(
         ctx,
         interaction,
         embed,
         vec![poise::serenity_prelude::CreateActionRow::Buttons(vec![
-            button(format!("cup:{owner}:join"), "Join queue", ButtonStyle::Success),
+            queue_btn,
             button(format!("hub:{owner}:home"), "Menu", ButtonStyle::Secondary),
         ])],
     )
     .await
+}
+
+async fn cup_leave(
+    ctx: FrameworkContext<'_, AppState, BotError>,
+    interaction: &ComponentInteraction,
+    owner: &str,
+) -> Result<(), BotError> {
+    let owner_id = owned(interaction, owner)?;
+    {
+        let mut queue = ctx.user_data.cup.lock().await;
+        prune_cup_queue(&mut queue);
+        queue.retain(|ticket| ticket.user_id != owner_id);
+    }
+    cup_board(ctx, interaction, owner_id).await
 }
 
 async fn cup_join(
@@ -578,6 +776,7 @@ async fn cup_join(
     let owner_id = owned(interaction, owner)?;
     let name = interaction.user.name.clone();
     let mut queue = state.cup.lock().await;
+    prune_cup_queue(&mut queue);
     if queue.iter().any(|ticket| ticket.user_id == owner_id) {
         return ephemeral_text(ctx, interaction, "You are already in the Nooora Cup queue.").await;
     }
@@ -585,11 +784,11 @@ async fn cup_join(
         user_id: owner_id,
         channel_id: interaction.channel_id.get(),
         name,
+        queued_at: Instant::now(),
     });
     if queue.len() < 2 {
-        let waiting = queue.len();
         drop(queue);
-        return ephemeral_text(ctx, interaction, &format!("Queued. {waiting} player waiting.")).await;
+        return cup_board(ctx, interaction, owner_id).await;
     }
     let Some(first) = queue.pop_front() else {
         return Ok(());
@@ -617,27 +816,39 @@ async fn cup_join(
     } else {
         second.name.as_str()
     };
+    let result_embed = ui::embed(
+        "Nooora Cup result",
+        format!(
+            "{winner_name} (<@{}>, power {}) beat {loser_name} (<@{}>, power {}).\nRatings: {} / {}.",
+            result.winner,
+            result.winner_power,
+            result.loser,
+            result.loser_power,
+            result.winner_rating,
+            result.loser_rating
+        ),
+    );
     interaction
         .create_response(
             ctx.serenity_context,
             CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new().embed(
-                    ui::embed(
-                        "Nooora Cup result",
-                        format!(
-                            "{winner_name} (<@{}>, power {}) beat {loser_name} (<@{}>, power {}).\nRatings: {} / {}.",
-                            result.winner,
-                            result.winner_power,
-                            result.loser,
-                            result.loser_power,
-                            result.winner_rating,
-                            result.loser_rating
-                        ),
-                    ),
-                ),
+                CreateInteractionResponseMessage::new().embed(result_embed.clone()),
             ),
         )
         .await?;
+    if first.channel_id != second.channel_id {
+        if let Err(err) = ChannelId::new(first.channel_id)
+            .send_message(
+                &ctx.serenity_context.http,
+                CreateMessage::new()
+                    .content(format!("<@{}>", first.user_id))
+                    .embed(result_embed),
+            )
+            .await
+        {
+            tracing::warn!(error = %err, channel_id = first.channel_id, "failed to notify first cup player");
+        }
+    }
     Ok(())
 }
 
@@ -897,7 +1108,7 @@ async fn refresh_trade(
     row: &econ::TradeRow,
 ) -> Result<(), BotError> {
     if let Some(message) = &modal.message {
-        message
+        if let Err(err) = message
             .channel_id
             .edit_message(
                 ctx.serenity_context,
@@ -906,7 +1117,10 @@ async fn refresh_trade(
                     .embed(economy::trade_embed(row))
                     .components(economy::trade_rows(row)),
             )
-            .await?;
+            .await
+        {
+            tracing::warn!(error = %err, trade_id = %row.trade_id, "failed to refresh trade message");
+        }
     }
     modal
         .create_response(

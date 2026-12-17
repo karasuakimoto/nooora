@@ -25,7 +25,7 @@ pub async fn board_reply(state: &AppState, owner: i64) -> Result<crate::ui::View
     };
     let mut buttons = vec![button(
         format!("quest:{owner}:daily"),
-        "Claim daily +4",
+        format!("Claim daily +{}", state.config.daily_gold),
         ButtonStyle::Success,
     )];
     for quest in quests.iter().filter(|quest| quest.progress >= quest.target && !quest.claimed) {

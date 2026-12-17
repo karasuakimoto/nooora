@@ -50,7 +50,7 @@ async fn build_drop(
     let png = match rendered {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) | Err(err) => {
-            drops::refund_unclaimed(&state.db, opened.drop_id, user_id).await?;
+            drops::refund_unclaimed(&state.db, opened.drop_id, user_id, state.config.drop_max).await?;
             return Err(err);
         }
     };
@@ -68,7 +68,10 @@ pub async fn issue(ctx: Context<'_>) -> Result<(), BotError> {
     let state = ctx.data().clone();
     let user_id = snowflake_i64(ctx.author().id.get())?;
     let channel_id = snowflake_i64(ctx.channel_id().get())?;
-    let guild_id = ctx.guild_id().map(|id| id.get() as i64);
+    let guild_id = ctx
+        .guild_id()
+        .map(|id| snowflake_i64(id.get()))
+        .transpose()?;
     let post = build_drop(&state, user_id, channel_id, guild_id).await?;
     let message = match ctx
         .send(
@@ -81,12 +84,12 @@ pub async fn issue(ctx: Context<'_>) -> Result<(), BotError> {
     {
         Ok(handle) => handle,
         Err(err) => {
-            drops::refund_unclaimed(&state.db, post.drop_id, post.user_id).await?;
+            drops::refund_unclaimed(&state.db, post.drop_id, post.user_id, state.config.drop_max).await?;
             return Err(BotError::Discord(err));
         }
     };
     if let Ok(sent) = message.message().await {
-        drops::attach_message(&state.db, post.drop_id, sent.id.get() as i64).await?;
+        drops::attach_message(&state.db, post.drop_id, snowflake_i64(sent.id.get())?).await?;
     }
     Ok(())
 }
@@ -98,7 +101,7 @@ pub async fn post_to_channel(
     guild_id: Option<i64>,
     user_id: i64,
 ) -> Result<(), BotError> {
-    let post = build_drop(state, user_id, channel_id.get() as i64, guild_id).await?;
+    let post = build_drop(state, user_id, snowflake_i64(channel_id.get())?, guild_id).await?;
     let message = channel_id
         .send_message(
             http,
@@ -110,17 +113,23 @@ pub async fn post_to_channel(
         .await;
     match message {
         Ok(sent) => {
-            drops::attach_message(&state.db, post.drop_id, sent.id.get() as i64).await?;
+            drops::attach_message(&state.db, post.drop_id, snowflake_i64(sent.id.get())?).await?;
             Ok(())
         }
         Err(err) => {
-            drops::refund_unclaimed(&state.db, post.drop_id, post.user_id).await?;
+            drops::refund_unclaimed(&state.db, post.drop_id, post.user_id, state.config.drop_max).await?;
             Err(BotError::Discord(err))
         }
     }
 }
 
 pub async fn faces_for_templates(state: &AppState, opened: &drops::OpenDrop) -> [CardFace; 3] {
+    let (img0, img1, img2) = tokio::join!(
+        images::load_base(state, opened.templates.first().and_then(|t| t.base_image_url.as_deref())),
+        images::load_base(state, opened.templates.get(1).and_then(|t| t.base_image_url.as_deref())),
+        images::load_base(state, opened.templates.get(2).and_then(|t| t.base_image_url.as_deref())),
+    );
+    let mut loaded = [img0, img1, img2].into_iter();
     let mut faces = Vec::new();
     for (index, template) in opened.templates.iter().enumerate() {
         faces.push(CardFace {
@@ -131,7 +140,7 @@ pub async fn faces_for_templates(state: &AppState, opened: &drops::OpenDrop) -> 
             variant: "normal".into(),
             print_number: None,
             card_uid: None,
-            base_png: images::load_base(state, template.base_image_url.as_deref()).await,
+            base_png: loaded.next().flatten(),
             cosmetics: Cosmetics::default(),
             slot_label: Some((index as u8) + 1),
             claimed: false,
@@ -185,6 +194,12 @@ pub async fn rerender(
     slots: &[drops::SlotView],
     expires_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(Vec<u8>, CreateEmbed, Vec<CreateActionRow>), BotError> {
+    let (img0, img1, img2) = tokio::join!(
+        images::load_base(state, slots.first().and_then(|s| s.base_image_url.as_deref())),
+        images::load_base(state, slots.get(1).and_then(|s| s.base_image_url.as_deref())),
+        images::load_base(state, slots.get(2).and_then(|s| s.base_image_url.as_deref())),
+    );
+    let mut loaded = [img0, img1, img2].into_iter();
     let mut faces = Vec::new();
     for slot in slots {
         faces.push(CardFace {
@@ -195,7 +210,7 @@ pub async fn rerender(
             variant: "normal".into(),
             print_number: slot.print_number,
             card_uid: slot.card_uid.clone(),
-            base_png: images::load_base(state, slot.base_image_url.as_deref()).await,
+            base_png: loaded.next().flatten(),
             cosmetics: Cosmetics::default(),
             slot_label: Some(slot.slot as u8),
             claimed: slot.claimed_by.is_some(),

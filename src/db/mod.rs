@@ -25,6 +25,34 @@ pub async fn begin_serializable(
         .map_err(BotError::from)
 }
 
+pub fn is_serialization_failure(err: &BotError) -> bool {
+    match err {
+        BotError::Db(sqlx::Error::Database(db)) => db.code().as_deref() == Some("40001"),
+        _ => false,
+    }
+}
+
+pub async fn retry_serializable<F, Fut, T>(mut op: F) -> Result<T, BotError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BotError>>,
+{
+    const MAX_ATTEMPTS: usize = 5;
+    for attempt in 0..MAX_ATTEMPTS {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if is_serialization_failure(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                let jitter_ms = rand::Rng::random_range(&mut rand::rng(), 10..40);
+                let delay_ms = (20u64 << attempt) + jitter_ms;
+                tracing::warn!(attempt = attempt + 1, delay_ms, "retrying serializable transaction");
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 pub async fn assert_gate(
     tx: &mut Transaction<'_, Postgres>,
     user_id: i64,

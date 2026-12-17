@@ -64,15 +64,15 @@ pub async fn open_drop(
     users::save_charges(&mut tx, user_id, drops, grabs, total_drops).await?;
     quests::bump(&mut tx, user_id, "drops", 1, now).await?;
 
-    let guild_series = match guild_id {
-        Some(id) => guild_series(&mut tx, id).await?,
-        None => None,
+    let (guild_series, guild_boost) = match guild_id {
+        Some(id) => guild_boost_info(&mut tx, id, config.series_boost).await?,
+        None => (None, config.series_boost),
     };
     let event_series = event_series(&mut tx, now).await?;
     let templates = roll_three(
         &mut tx,
         guild_series.as_deref(),
-        config.series_boost,
+        guild_boost,
         event_series.as_deref(),
         config.event_boost,
     )
@@ -118,7 +118,19 @@ pub async fn attach_message(pool: &PgPool, drop_id: i64, message_id: i64) -> Res
     Ok(())
 }
 
-pub async fn refund_unclaimed(pool: &PgPool, drop_id: i64, user_id: i64) -> Result<(), BotError> {
+pub async fn prune_expired(pool: &PgPool) -> Result<u64, BotError> {
+    let result = sqlx::query("DELETE FROM drops WHERE expires_at < now() - INTERVAL '24 hours'")
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+pub async fn refund_unclaimed(
+    pool: &PgPool,
+    drop_id: i64,
+    user_id: i64,
+    drop_max: i32,
+) -> Result<(), BotError> {
     let mut tx = db::begin(pool).await?;
     let claimed: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM drop_slots WHERE drop_id = $1 AND claimed_by IS NOT NULL",
@@ -128,10 +140,13 @@ pub async fn refund_unclaimed(pool: &PgPool, drop_id: i64, user_id: i64) -> Resu
     .await?;
     if claimed == 0 {
         let user = users::lock_user(&mut tx, user_id).await?;
-        let restored = Pool {
-            charges: user.drop_charges as i32 + 1,
-            next_regen_at: user.drop_next_regen,
-        };
+        let restored = charges::refund(
+            Pool {
+                charges: user.drop_charges as i32,
+                next_regen_at: user.drop_next_regen,
+            },
+            drop_max,
+        );
         let grabs = Pool {
             charges: user.grab_charges as i32,
             next_regen_at: user.grab_next_regen,
@@ -275,48 +290,53 @@ async fn roll_three(
     event_series: Option<&str>,
     event_boost: f64,
 ) -> Result<Vec<TemplateRow>, BotError> {
-    let mut picked = Vec::new();
-    let mut excluded: Vec<i64> = Vec::new();
-    for _ in 0..3 {
-        let row = sqlx::query_as::<_, TemplateRow>(
-            r#"
-            SELECT template_id, character_name, series_id, series_name, base_image_url, rarity_tier, weight
-            FROM card_templates
-            WHERE NOT (template_id = ANY($1))
-            ORDER BY -ln(GREATEST(random(), 1e-12)) / GREATEST(
-                LEAST(
-                    weight::float8
-                        * CASE WHEN $2::text IS NOT NULL AND series_id = $2 THEN $3 ELSE 1 END
-                        * CASE WHEN $4::text IS NOT NULL AND series_id = $4 THEN $5 ELSE 1 END,
-                    weight::float8 * 9
-                ),
-                0.000001
-            )
-            LIMIT 1
-            "#,
+    // Efraimidis-Spirakis exponential keys: taking the top 3 in one query
+    // gives exact weighted sampling without replacement in a single scan.
+    let picked = sqlx::query_as::<_, TemplateRow>(
+        r#"
+        SELECT template_id, character_name, series_id, series_name, base_image_url, rarity_tier, weight
+        FROM card_templates
+        ORDER BY -ln(GREATEST(random(), 1e-12)) / GREATEST(
+            LEAST(
+                weight::float8
+                    * CASE WHEN $1::text IS NOT NULL AND series_id = $1 THEN $2 ELSE 1 END
+                    * CASE WHEN $3::text IS NOT NULL AND series_id = $3 THEN $4 ELSE 1 END,
+                weight::float8 * 9
+            ),
+            0.000001
         )
-        .bind(&excluded)
-        .bind(guild_series)
-        .bind(guild_boost)
-        .bind(event_series)
-        .bind(event_boost)
-        .fetch_one(&mut **tx)
-        .await?;
-        excluded.push(row.template_id);
-        picked.push(row);
+        LIMIT 3
+        "#,
+    )
+    .bind(guild_series)
+    .bind(guild_boost)
+    .bind(event_series)
+    .bind(event_boost)
+    .fetch_all(&mut **tx)
+    .await?;
+    if picked.len() < 3 {
+        return Err(BotError::user_message(
+            "card catalog must contain at least 3 templates",
+        ));
     }
     Ok(picked)
 }
 
-async fn guild_series(
+async fn guild_boost_info(
     tx: &mut Transaction<'_, Postgres>,
     guild_id: i64,
-) -> Result<Option<String>, BotError> {
-    sqlx::query_scalar("SELECT linked_series_id FROM guild_settings WHERE guild_id = $1")
-        .bind(guild_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(BotError::from)
+    default_boost: f64,
+) -> Result<(Option<String>, f64), BotError> {
+    let row: Option<(Option<String>, f64)> = sqlx::query_as(
+        "SELECT linked_series_id, series_boost FROM guild_settings WHERE guild_id = $1",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match row {
+        Some((series, boost)) => Ok((series, boost.clamp(1.0, 9.0))),
+        None => Ok((None, default_boost)),
+    }
 }
 
 async fn event_series(

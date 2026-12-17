@@ -103,6 +103,7 @@ pub async fn set_series(
     pool: &PgPool,
     guild_id: i64,
     series_id: &str,
+    series_boost: f64,
     cooldown: chrono::Duration,
 ) -> Result<GuildRow, BotError> {
     let series_id = series_id.trim().to_ascii_lowercase();
@@ -111,11 +112,13 @@ pub async fn set_series(
             "series ids are 6 letters or digits, for example `086c62`",
         ));
     }
+    let boost = series_boost.clamp(1.0, 9.0);
     let mut tx = crate::db::begin(pool).await?;
     sqlx::query(
-        "INSERT INTO guild_settings (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
+        "INSERT INTO guild_settings (guild_id, series_boost) VALUES ($1, $2) ON CONFLICT (guild_id) DO NOTHING",
     )
     .bind(guild_id)
+    .bind(boost)
     .execute(&mut *tx)
     .await?;
     let current: (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
@@ -147,12 +150,14 @@ pub async fn set_series(
         r#"
         UPDATE guild_settings
         SET linked_series_id = $2,
+            series_boost = $3,
             last_series_change_at = now()
         WHERE guild_id = $1
         "#,
     )
     .bind(guild_id)
     .bind(&series_id)
+    .bind(boost)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

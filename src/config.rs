@@ -20,9 +20,15 @@ pub struct Config {
     pub register_global: bool,
     pub drop_ttl: Duration,
     pub daily_gold: i64,
+    pub sync_pages: u32,
 }
 
 impl Config {
+    pub fn database_url_from_env() -> Result<String, BotError> {
+        let _ = dotenvy::dotenv();
+        required("DATABASE_URL")
+    }
+
     pub fn from_env() -> Result<Self, BotError> {
         let _ = dotenvy::dotenv();
         let database_url = required("DATABASE_URL")?;
@@ -55,7 +61,8 @@ impl Config {
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
             drop_ttl: Duration::from_secs(env_u64("NOOORA_DROP_TTL_SECS", 180).max(30)),
-            daily_gold: 4,
+            daily_gold: env_i64("NOOORA_DAILY_GOLD", 4).max(1),
+            sync_pages: env_u64("NOOORA_SYNC_PAGES", 0).min(u32::MAX as u64) as u32,
         })
     }
 }
@@ -67,6 +74,13 @@ fn required(key: &str) -> Result<String, BotError> {
 }
 
 fn env_i32(key: &str, default: i32) -> i32 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_i64(key: &str, default: i64) -> i64 {
     env::var(key)
         .ok()
         .and_then(|v| v.parse().ok())

@@ -39,7 +39,7 @@ pub async fn trade(
         )
         .await?;
     if let Ok(message) = sent.message().await {
-        economy::set_message(&state.db, &row.trade_id, message.id.get() as i64).await?;
+        economy::set_message(&state.db, &row.trade_id, snowflake_i64(message.id.get())?).await?;
     }
     Ok(())
 }
@@ -115,8 +115,13 @@ pub fn trade_rows(trade: &TradeRow) -> Vec<poise::serenity_prelude::CreateAction
 }
 
 pub async fn market_reply(state: &AppState, owner: i64, page: i64) -> Result<crate::ui::View, BotError> {
-    let (rows, total) = economy::market_page(&state.db, page).await?;
+    let (mut rows, total) = economy::market_page(&state.db, page).await?;
     let pages = ((total.max(1) + 4) / 5).max(1);
+    let page = page.clamp(0, pages.saturating_sub(1));
+    if rows.is_empty() && page > 0 {
+        let (fallback, _) = economy::market_page(&state.db, page).await?;
+        rows = fallback;
+    }
     let body = if rows.is_empty() {
         "No active listings.".to_string()
     } else {
@@ -127,15 +132,24 @@ pub async fn market_reply(state: &AppState, owner: i64, page: i64) -> Result<cra
             .disabled(page <= 0),
         button(format!("hub:{owner}:market:{}", page + 1), "Next", ButtonStyle::Secondary)
             .disabled(page + 1 >= pages),
-        button(format!("mkt:{owner}:list"), "List a card", ButtonStyle::Primary),
+        button(format!("mkt:{owner}:list"), "List card", ButtonStyle::Primary),
+        button(format!("mkt:{owner}:listcos"), "List cosmetic", ButtonStyle::Primary),
         button(format!("hub:{owner}:home"), "Menu", ButtonStyle::Secondary),
     ];
     for listing in rows.iter().take(5) {
-        buttons.push(button(
-            format!("mkt:{owner}:buy:{}", listing.listing_id),
-            ui::trunc(&format!("Buy #{} · {}", listing.listing_id, listing.price_gold), 80),
-            ButtonStyle::Success,
-        ));
+        if listing.seller_id == owner {
+            buttons.push(button(
+                format!("mkt:{owner}:cancel:{}:{page}", listing.listing_id),
+                ui::trunc(&format!("Cancel #{}", listing.listing_id), 80),
+                ButtonStyle::Danger,
+            ));
+        } else {
+            buttons.push(button(
+                format!("mkt:{owner}:buy:{}:{page}", listing.listing_id),
+                ui::trunc(&format!("Buy #{} · {}", listing.listing_id, listing.price_gold), 80),
+                ButtonStyle::Success,
+            ));
+        }
     }
     Ok(ui::View::new(ui::embed(format!("Market {}/{}", page + 1, pages), body))
         .components(chunk_buttons(buttons)))

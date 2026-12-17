@@ -21,7 +21,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: x86_64-unknown-linux-musl
+      - name: Run unit tests and clippy
+        run: |
+          cargo test
+          cargo clippy --all-targets
       - name: Build static Alpine release
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc

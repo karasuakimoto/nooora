@@ -54,6 +54,14 @@ pub fn try_spend(
     Ok(spent)
 }
 
+pub fn refund(mut pool: Pool, max: i32) -> Pool {
+    pool.charges = (pool.charges + 1).min(max);
+    if pool.charges >= max {
+        pool.next_regen_at = None;
+    }
+    pool
+}
+
 fn chrono_step(every: Duration) -> ChronoDuration {
     ChronoDuration::seconds(every.as_secs().max(1) as i64)
 }
@@ -108,5 +116,24 @@ mod tests {
         let mid = reconcile(pool, at(100), 3, Duration::from_secs(100));
         assert_eq!(mid.charges, 1);
         assert_eq!(mid.next_regen_at, Some(at(200)));
+    }
+
+    #[test]
+    fn refund_clamps_to_max_and_clears_regen_when_full() {
+        let partial = Pool {
+            charges: 1,
+            next_regen_at: Some(at(100)),
+        };
+        let back_to_two = refund(partial, 3);
+        assert_eq!(back_to_two.charges, 2);
+        assert_eq!(back_to_two.next_regen_at, Some(at(100)));
+
+        let back_to_full = refund(back_to_two, 3);
+        assert_eq!(back_to_full.charges, 3);
+        assert!(back_to_full.next_regen_at.is_none());
+
+        let capped = refund(back_to_full, 3);
+        assert_eq!(capped.charges, 3);
+        assert!(capped.next_regen_at.is_none());
     }
 }

@@ -22,8 +22,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub fonts: Fonts,
     pub images: Cache<String, Arc<Vec<u8>>>,
-    pub drop_locks: Arc<DashMap<i64, Arc<Mutex<()>>>>,
-    pub trade_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    pub drop_locks: Cache<i64, Arc<Mutex<()>>>,
+    pub trade_locks: Cache<String, Arc<Mutex<()>>>,
     pub cup: Arc<Mutex<VecDeque<CupTicket>>>,
     pub rates: Arc<RateLimiter>,
     bot_id: Arc<AtomicU64>,
@@ -34,12 +34,14 @@ pub struct CupTicket {
     pub user_id: i64,
     pub channel_id: u64,
     pub name: String,
+    pub queued_at: Instant,
 }
 
 pub struct RateLimiter {
     hits: DashMap<u64, VecDeque<Instant>>,
     limit: usize,
     window: Duration,
+    checks: AtomicU64,
 }
 
 impl RateLimiter {
@@ -48,11 +50,16 @@ impl RateLimiter {
             hits: DashMap::new(),
             limit,
             window,
+            checks: AtomicU64::new(0),
         }
     }
 
     pub fn check(&self, user_id: u64) -> Result<(), Duration> {
         let now = Instant::now();
+        let count = self.checks.fetch_add(1, Ordering::Relaxed);
+        if count % 256 == 255 || self.hits.len() > 2048 {
+            self.sweep(now);
+        }
         let mut entry = self.hits.entry(user_id).or_default();
         while entry.front().is_some_and(|at| now.duration_since(*at) > self.window) {
             entry.pop_front();
@@ -64,6 +71,15 @@ impl RateLimiter {
         }
         entry.push_back(now);
         Ok(())
+    }
+
+    pub fn sweep(&self, now: Instant) {
+        self.hits.retain(|_, queue| {
+            while queue.front().is_some_and(|at| now.duration_since(*at) > self.window) {
+                queue.pop_front();
+            }
+            !queue.is_empty()
+        });
     }
 }
 
@@ -120,8 +136,14 @@ impl AppState {
                 .max_capacity(512)
                 .time_to_live(Duration::from_secs(60 * 60))
                 .build(),
-            drop_locks: Arc::new(DashMap::new()),
-            trade_locks: Arc::new(DashMap::new()),
+            drop_locks: Cache::builder()
+                .max_capacity(4096)
+                .time_to_idle(Duration::from_secs(10 * 60))
+                .build(),
+            trade_locks: Cache::builder()
+                .max_capacity(4096)
+                .time_to_idle(Duration::from_secs(30 * 60))
+                .build(),
             cup: Arc::new(Mutex::new(VecDeque::new())),
             rates: Arc::new(RateLimiter::new(8, Duration::from_secs(10))),
             bot_id: Arc::new(AtomicU64::new(0)),
@@ -144,16 +166,14 @@ impl AppState {
 
     pub async fn lock_drop(&self, drop_id: i64) -> Arc<Mutex<()>> {
         self.drop_locks
-            .entry(drop_id)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .get_with(drop_id, async { Arc::new(Mutex::new(())) })
+            .await
     }
 
     pub async fn lock_trade(&self, trade_id: &str) -> Arc<Mutex<()>> {
         self.trade_locks
-            .entry(trade_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .get_with(trade_id.to_string(), async { Arc::new(Mutex::new(())) })
+            .await
     }
 
     pub async fn redis_try_lock(&self, key: &str, ttl_secs: u64) -> bool {
@@ -197,5 +217,15 @@ mod tests {
         assert!(limiter.check(1).is_ok());
         assert!(limiter.check(1).is_err());
         assert!(limiter.check(2).is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_sweep_evicts_expired_users() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(10));
+        assert!(limiter.check(1).is_ok());
+        assert!(limiter.check(2).is_ok());
+        assert_eq!(limiter.hits.len(), 2);
+        limiter.sweep(Instant::now() + Duration::from_secs(11));
+        assert_eq!(limiter.hits.len(), 0);
     }
 }

@@ -9,6 +9,7 @@ mod images;
 mod models;
 mod prefix;
 mod state;
+mod sync;
 mod ui;
 
 use std::time::Duration;
@@ -34,6 +35,11 @@ async fn main() {
 }
 
 async fn run() -> Result<(), BotError> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("sync" | "sync-anilist")) {
+        return run_sync_cli(&args[1..]).await;
+    }
+
     let config = config::Config::from_env()?;
     let state = AppState::connect(config).await?;
     sqlx::migrate!("./migrations")
@@ -41,6 +47,31 @@ async fn run() -> Result<(), BotError> {
         .await
         .map_err(|err| BotError::user_message(format!("migration failed: {err}")))?;
     log_catalog(&state).await?;
+
+    let mut background_sync = None;
+    if state.config.sync_pages > 0 {
+        let synced_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM card_templates WHERE anilist_character_id IS NOT NULL",
+        )
+        .fetch_one(&state.db)
+        .await?;
+        let target = (state.config.sync_pages as i64) * 300;
+        if synced_count < target {
+            let db = state.db.clone();
+            let http = state.http.clone();
+            let pages = state.config.sync_pages;
+            background_sync = Some(tokio::spawn(async move {
+                let opts = sync::SyncOptions {
+                    start_page: 1,
+                    max_pages: Some(pages),
+                    delay_ms: 850,
+                };
+                if let Err(err) = sync::run_anilist_sync(&db, &http, opts).await {
+                    tracing::warn!(error = %err, "background AniList catalog sync stopped");
+                }
+            }));
+        }
+    }
 
     let setup_state = state.clone();
     let dev_guild = state.config.dev_guild_id;
@@ -94,12 +125,59 @@ async fn run() -> Result<(), BotError> {
         .framework(framework)
         .await?;
     let manager = client.shard_manager.clone();
+    let prune_pool = state.db.clone();
+    let pruner = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match db::drops::prune_expired(&prune_pool).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed, "pruned expired drops");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to prune expired drops");
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         shutdown_signal().await;
         tracing::info!("shutdown signal received");
+        pruner.abort();
+        if let Some(handle) = background_sync {
+            handle.abort();
+        }
         manager.shutdown_all().await;
     });
     client.start().await?;
+    Ok(())
+}
+
+async fn run_sync_cli(args: &[String]) -> Result<(), BotError> {
+    let options = sync::SyncOptions::parse_cli(args)?;
+    let database_url = config::Config::database_url_from_env()?;
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await?;
+    sqlx::migrate!("./migrations")
+        .run(&db)
+        .await
+        .map_err(|err| BotError::user_message(format!("migration failed: {err}")))?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|err| BotError::user_message(format!("http client: {err}")))?;
+    let summary = sync::run_anilist_sync(&db, &http, options).await?;
+    tracing::info!(
+        pages = summary.pages_fetched,
+        series = summary.series_touched,
+        characters = summary.characters_upserted,
+        skipped = summary.skipped,
+        "sync complete"
+    );
     Ok(())
 }
 
@@ -107,15 +185,22 @@ async fn log_catalog(state: &AppState) -> Result<(), BotError> {
     let templates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM card_templates")
         .fetch_one(&state.db)
         .await?;
+    let with_art: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM card_templates WHERE base_image_url IS NOT NULL",
+    )
+    .fetch_one(&state.db)
+    .await?;
     let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
         .fetch_one(&state.db)
         .await?;
     let cosmetics: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cosmetics")
         .fetch_one(&state.db)
         .await?;
-    tracing::info!(templates, series, cosmetics, "catalog ready");
-    if templates < 40_000 {
-        tracing::warn!("card catalog is below the 40,000 template target");
+    tracing::info!(templates, with_art, series, cosmetics, "catalog ready");
+    if with_art == 0 {
+        tracing::info!(
+            "tip: run `nooora sync --all` (or `--pages 20`) or set NOOORA_SYNC_PAGES to import AniList anime characters and artwork"
+        );
     }
     if cosmetics < 12_000 {
         tracing::warn!("cosmetics registry is below the 12,000 target");
