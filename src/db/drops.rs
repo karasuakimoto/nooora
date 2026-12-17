@@ -292,7 +292,34 @@ async fn roll_three(
 ) -> Result<Vec<TemplateRow>, BotError> {
     // Efraimidis-Spirakis exponential keys: taking the top 3 in one query
     // gives exact weighted sampling without replacement in a single scan.
+    // Prefer cards with real artwork so drops always display character pictures.
     let picked = sqlx::query_as::<_, TemplateRow>(
+        r#"
+        SELECT template_id, character_name, series_id, series_name, base_image_url, rarity_tier, weight
+        FROM card_templates
+        WHERE base_image_url IS NOT NULL AND base_image_url <> ''
+        ORDER BY -ln(GREATEST(random(), 1e-12)) / GREATEST(
+            LEAST(
+                weight::float8
+                    * CASE WHEN $1::text IS NOT NULL AND series_id = $1 THEN $2 ELSE 1 END
+                    * CASE WHEN $3::text IS NOT NULL AND series_id = $3 THEN $4 ELSE 1 END,
+                weight::float8 * 9
+            ),
+            0.000001
+        )
+        LIMIT 3
+        "#,
+    )
+    .bind(guild_series)
+    .bind(guild_boost)
+    .bind(event_series)
+    .bind(event_boost)
+    .fetch_all(&mut **tx)
+    .await?;
+    if picked.len() == 3 {
+        return Ok(picked);
+    }
+    let fallback = sqlx::query_as::<_, TemplateRow>(
         r#"
         SELECT template_id, character_name, series_id, series_name, base_image_url, rarity_tier, weight
         FROM card_templates
@@ -314,12 +341,12 @@ async fn roll_three(
     .bind(event_boost)
     .fetch_all(&mut **tx)
     .await?;
-    if picked.len() < 3 {
+    if fallback.len() < 3 {
         return Err(BotError::user_message(
             "card catalog must contain at least 3 templates",
         ));
     }
-    Ok(picked)
+    Ok(fallback)
 }
 
 async fn guild_boost_info(

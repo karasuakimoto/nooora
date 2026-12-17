@@ -49,25 +49,44 @@ async fn run() -> Result<(), BotError> {
     log_catalog(&state).await?;
 
     let mut background_sync = None;
-    if state.config.sync_pages > 0 {
-        let synced_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM card_templates WHERE anilist_character_id IS NOT NULL",
+    let with_art: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM card_templates WHERE base_image_url IS NOT NULL AND base_image_url <> ''",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let pages = if state.config.sync_pages > 0 {
+        state.config.sync_pages
+    } else if with_art < 100 {
+        20
+    } else {
+        0
+    };
+    if pages > 0 {
+        let anilist_synced: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM card_templates WHERE anilist_character_id IS NOT NULL AND base_image_url IS NOT NULL",
         )
         .fetch_one(&state.db)
         .await?;
-        let target = (state.config.sync_pages as i64) * 300;
-        if synced_count < target {
+        let has_games: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM series WHERE series_name = 'League of Legends')",
+        )
+        .fetch_one(&state.db)
+        .await?;
+        let target = (pages as i64) * 300;
+        let need_games = !has_games;
+        let need_anime = anilist_synced < target;
+        if need_games || need_anime {
             let db = state.db.clone();
-            let http = state.http.clone();
-            let pages = state.config.sync_pages;
             background_sync = Some(tokio::spawn(async move {
                 let opts = sync::SyncOptions {
                     start_page: 1,
                     max_pages: Some(pages),
                     delay_ms: 850,
+                    include_games: need_games,
+                    include_anime: need_anime,
                 };
-                if let Err(err) = sync::run_anilist_sync(&db, &http, opts).await {
-                    tracing::warn!(error = %err, "background AniList catalog sync stopped");
+                if let Err(err) = sync::run_catalog_sync(&db, opts).await {
+                    tracing::warn!(error = %err, "background catalog sync stopped");
                 }
             }));
         }
@@ -166,15 +185,13 @@ async fn run_sync_cli(args: &[String]) -> Result<(), BotError> {
         .run(&db)
         .await
         .map_err(|err| BotError::user_message(format!("migration failed: {err}")))?;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|err| BotError::user_message(format!("http client: {err}")))?;
-    let summary = sync::run_anilist_sync(&db, &http, options).await?;
+    let summary = sync::run_catalog_sync(&db, options).await?;
     tracing::info!(
         pages = summary.pages_fetched,
         series = summary.series_touched,
+        game_characters = summary.game_characters_upserted,
         characters = summary.characters_upserted,
+        pruned_unpictured = summary.pruned_unpictured,
         skipped = summary.skipped,
         "sync complete"
     );

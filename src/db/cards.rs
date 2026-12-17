@@ -94,7 +94,7 @@ pub async fn search(pool: &PgPool, query: &str) -> Result<Vec<SearchHit>, BotErr
            OR character_name ILIKE $1 ESCAPE '\'
            OR series_name ILIKE $1 ESCAPE '\'
            OR similarity(character_name, $3) > 0.2
-        ORDER BY (series_id = $2) DESC, similarity(character_name, $3) DESC, weight DESC, character_name
+        ORDER BY (series_id = $2) DESC, (base_image_url IS NOT NULL) DESC, similarity(character_name, $3) DESC, weight DESC, character_name
         LIMIT 10
         "#,
     )
@@ -112,7 +112,7 @@ pub async fn search(pool: &PgPool, query: &str) -> Result<Vec<SearchHit>, BotErr
             WHERE character_name ILIKE $1 ESCAPE '\'
                OR series_name ILIKE $1 ESCAPE '\'
                OR series_id = $2
-            ORDER BY (series_id = $2) DESC, weight DESC, character_name
+            ORDER BY (series_id = $2) DESC, (base_image_url IS NOT NULL) DESC, weight DESC, character_name
             LIMIT 10
             "#,
         )

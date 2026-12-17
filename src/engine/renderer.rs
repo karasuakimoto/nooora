@@ -80,12 +80,43 @@ fn compose_card(fonts: &Fonts, face: &CardFace) -> RgbaImage {
 }
 
 fn base_layer(face: &CardFace) -> RgbaImage {
+    let mut backdrop = procedural(face);
     if let Some(bytes) = &face.base_png {
-        if let Ok(decoded) = image::load_from_memory(bytes) {
-            return cover(&decoded.to_rgba8(), CARD_W, CARD_H);
+        match image::load_from_memory(bytes) {
+            Ok(decoded) => {
+                let rgba = decoded.to_rgba8();
+                if has_transparent_corners(&rgba) {
+                    let max_w = CARD_W - 24;
+                    let max_h = CARD_H - 136;
+                    let fitted = contain(&rgba, max_w, max_h);
+                    let ox = (CARD_W - fitted.width()) / 2;
+                    let oy = 20 + (max_h.saturating_sub(fitted.height())) / 2;
+                    blit_alpha(&mut backdrop, &fitted, ox, oy);
+                } else {
+                    let covered = cover(&rgba, CARD_W, CARD_H);
+                    blit_alpha(&mut backdrop, &covered, 0, 0);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(character = %face.character_name, error = %err, "failed to decode card artwork");
+            }
         }
     }
-    procedural(face)
+    backdrop
+}
+
+fn has_transparent_corners(img: &RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let corners = [
+        img.get_pixel(0, 0).0[3],
+        img.get_pixel(w - 1, 0).0[3],
+        img.get_pixel(0, h - 1).0[3],
+        img.get_pixel(w - 1, h - 1).0[3],
+    ];
+    corners.iter().any(|&a| a < 240)
 }
 
 fn procedural(face: &CardFace) -> RgbaImage {
@@ -366,8 +397,33 @@ fn cover(src: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     let nh = ((sh as f32) * scale).ceil().max(1.0) as u32;
     let resized = image::imageops::resize(src, nw, nh, image::imageops::FilterType::Triangle);
     let x = nw.saturating_sub(w) / 2;
-    let y = nh.saturating_sub(h) / 2;
+    // Slight top bias keeps character heads/faces framed above the footer.
+    let y = nh.saturating_sub(h) / 5;
     image::imageops::crop_imm(&resized, x, y, w, h).to_image()
+}
+
+fn contain(src: &RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 {
+        return RgbaImage::new(1, 1);
+    }
+    let scale = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
+    let nw = ((sw as f32) * scale).round().max(1.0) as u32;
+    let nh = ((sh as f32) * scale).round().max(1.0) as u32;
+    image::imageops::resize(src, nw, nh, image::imageops::FilterType::Triangle)
+}
+
+fn blit_alpha(dest: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
+    for (x, y, pixel) in src.enumerate_pixels() {
+        if pixel.0[3] == 0 {
+            continue;
+        }
+        let dx = ox + x;
+        let dy = oy + y;
+        if dx < dest.width() && dy < dest.height() {
+            blend_pixel(dest, dx, dy, *pixel);
+        }
+    }
 }
 
 fn blit(dest: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
@@ -514,5 +570,28 @@ mod tests {
         let faces = [sample("A"), sample("B"), sample("C")];
         let strip = render_drop_strip(&fonts, &faces).unwrap();
         assert!(strip.len() > one.len());
+    }
+
+    #[test]
+    fn renders_opaque_and_transparent_base_artwork() {
+        let fonts = Fonts::load().unwrap();
+
+        let opaque_png = encode_png(&RgbaImage::from_pixel(200, 300, Rgba([220, 40, 80, 255]))).unwrap();
+        let mut opaque_face = sample("Ahri");
+        opaque_face.base_png = Some(opaque_png);
+        let rendered_opaque = render_card(&fonts, &opaque_face).unwrap();
+        assert!(rendered_opaque.starts_with(b"\x89PNG"));
+
+        let mut cutout = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+        for y in 40..160 {
+            for x in 40..160 {
+                cutout.put_pixel(x, y, Rgba([255, 220, 60, 255]));
+            }
+        }
+        let cutout_png = encode_png(&cutout).unwrap();
+        let mut cutout_face = sample("Pikachu");
+        cutout_face.base_png = Some(cutout_png);
+        let rendered_cutout = render_card(&fonts, &cutout_face).unwrap();
+        assert!(rendered_cutout.starts_with(b"\x89PNG"));
     }
 }

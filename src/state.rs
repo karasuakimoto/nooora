@@ -122,7 +122,8 @@ impl AppState {
         };
 
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
+            .user_agent("NoooraBot/0.1 (https://github.com/karasuakimoto/nooora)")
+            .timeout(Duration::from_secs(10))
             .build()
             .map_err(|err| BotError::user_message(format!("http client: {err}")))?;
 
