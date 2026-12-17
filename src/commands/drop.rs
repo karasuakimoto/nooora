@@ -65,6 +65,7 @@ async fn build_drop(
 }
 
 pub async fn issue(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer().await?;
     let state = ctx.data().clone();
     let user_id = snowflake_i64(ctx.author().id.get())?;
     let channel_id = snowflake_i64(ctx.channel_id().get())?;

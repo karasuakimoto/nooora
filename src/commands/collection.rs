@@ -17,6 +17,7 @@ pub async fn cards(
 ) -> Result<(), BotError> {
     let owner = snowflake_i64(ctx.author().id.get())?;
     if let Some(uid) = card {
+        ctx.defer().await?;
         let view = inspect_reply(&ctx.data().clone(), owner, uid.trim()).await?;
         ctx.send(view.into_reply()).await?;
         return Ok(());

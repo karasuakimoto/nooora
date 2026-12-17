@@ -1,6 +1,6 @@
 use poise::serenity_prelude::{
     ButtonStyle, Colour, CreateActionRow, CreateAttachment, CreateButton, CreateEmbed,
-    CreateEmbedFooter, CreateInteractionResponseMessage,
+    CreateEmbedFooter, CreateInteractionResponseMessage, EditAttachments, EditInteractionResponse,
 };
 
 use crate::error::EMBED_COLOR;
@@ -84,6 +84,17 @@ impl View {
             message = message.add_file(CreateAttachment::bytes(bytes, name));
         }
         message
+    }
+
+    pub fn into_edit(self) -> EditInteractionResponse {
+        let mut edit = EditInteractionResponse::new()
+            .content(self.content)
+            .embed(self.embed)
+            .components(self.components);
+        if let Some((bytes, name)) = self.file {
+            edit = edit.attachments(EditAttachments::new().add(CreateAttachment::bytes(bytes, name)));
+        }
+        edit
     }
 }
 

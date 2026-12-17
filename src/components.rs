@@ -2,9 +2,9 @@ use std::time::{Duration, Instant};
 
 use poise::serenity_prelude::{
     ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind, CreateActionRow,
-    CreateInputText, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditInteractionResponse,
-    InputTextStyle, Interaction, ModalInteraction,
+    CreateAttachment, CreateInputText, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage, CreateModal,
+    EditAttachments, EditInteractionResponse, InputTextStyle, Interaction, ModalInteraction,
 };
 use poise::FrameworkContext;
 
@@ -243,14 +243,21 @@ async fn on_modal(
         }
         ["m", "cos", owner, card_uid, field] => {
             let owner_id = owned_id(modal.user.id.get(), owner)?;
-            collection::apply_field(state, owner_id, card_uid, field, &value).await?;
-            let reply = collection::inspect_reply(state, owner_id, card_uid).await?;
             modal
-                .create_response(
-                    ctx.serenity_context,
-                    CreateInteractionResponse::UpdateMessage(reply.into_update()),
-                )
+                .create_response(ctx.serenity_context, CreateInteractionResponse::Acknowledge)
                 .await?;
+            let outcome: Result<(), BotError> = async {
+                collection::apply_field(state, owner_id, card_uid, field, &value).await?;
+                let reply = collection::inspect_reply(state, owner_id, card_uid).await?;
+                modal
+                    .edit_response(ctx.serenity_context, reply.into_edit())
+                    .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = outcome {
+                modal_followup_err(ctx, modal, &err).await?;
+            }
             Ok(())
         }
         ["m", "series", guild, user] => {
@@ -454,18 +461,34 @@ async fn grab(
     slot_raw: &str,
 ) -> Result<(), BotError> {
     let state = ctx.user_data;
+    // Acknowledge immediately (DEFERRED_UPDATE_MESSAGE) so Discord's 3-second
+    // interaction deadline never expires while locking, claiming, or rendering.
+    interaction
+        .create_response(ctx.serenity_context, CreateInteractionResponse::Acknowledge)
+        .await?;
     let drop_id: i64 = drop_raw.parse().unwrap_or(0);
     let slot: i16 = slot_raw.parse().unwrap_or(0);
-    let user_id = snowflake_i64(interaction.user.id.get())?;
+    let user_id = match snowflake_i64(interaction.user.id.get()) {
+        Ok(id) => id,
+        Err(err) => return component_followup_err(ctx, interaction, &err).await,
+    };
     let local = state.lock_drop(drop_id).await;
     let _guard = local.lock().await;
     let key = format!("nooora:drop:{drop_id}");
     if !state.redis_try_lock(&key, 30).await {
-        return ephemeral(ctx, interaction, &BotError::user_message("someone else is resolving this drop")).await;
+        return component_followup_err(
+            ctx,
+            interaction,
+            &BotError::user_message("someone else is resolving this drop"),
+        )
+        .await;
     }
     let outcome = claim_and_paint(ctx, interaction, state, drop_id, slot, user_id).await;
     state.redis_unlock(&key).await;
-    outcome
+    if let Err(err) = outcome {
+        component_followup_err(ctx, interaction, &err).await?;
+    }
+    Ok(())
 }
 
 async fn claim_and_paint(
@@ -486,14 +509,12 @@ async fn claim_and_paint(
     let fresh = drops::load_slots(&state.db, drop_id).await?;
     let (png, embed, rows) = drop::rerender(state, drop_id, &fresh, expires).await?;
     interaction
-        .create_response(
+        .edit_response(
             ctx.serenity_context,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .embed(embed)
-                    .components(rows)
-                    .add_file(poise::serenity_prelude::CreateAttachment::bytes(png, "drop.png")),
-            ),
+            EditInteractionResponse::new()
+                .embed(embed)
+                .components(rows)
+                .attachments(EditAttachments::new().add(CreateAttachment::bytes(png, "drop.png"))),
         )
         .await?;
     interaction
@@ -522,8 +543,18 @@ async fn inspect_selected(
     let Some(uid) = values.first() else {
         return Ok(());
     };
-    let reply = collection::inspect_reply(ctx.user_data, owner_id, uid).await?;
-    update_view(ctx, interaction, reply).await
+    interaction
+        .create_response(ctx.serenity_context, CreateInteractionResponse::Acknowledge)
+        .await?;
+    match collection::inspect_reply(ctx.user_data, owner_id, uid).await {
+        Ok(reply) => {
+            interaction
+                .edit_response(ctx.serenity_context, reply.into_edit())
+                .await?;
+            Ok(())
+        }
+        Err(err) => component_followup_err(ctx, interaction, &err).await,
+    }
 }
 
 async fn album_selected(
@@ -1036,14 +1067,81 @@ async fn ephemeral(
     interaction: &ComponentInteraction,
     err: &BotError,
 ) -> Result<(), BotError> {
-    interaction
+    if !err.is_user_facing() {
+        tracing::error!(error = %err, "component handler failed");
+    }
+    let embed = if err.is_user_facing() {
+        err.user_embed()
+    } else {
+        BotError::user_message("Something broke while handling that.").user_embed()
+    };
+    if interaction
         .create_response(
             ctx.serenity_context,
             CreateInteractionResponse::Message(
                 CreateInteractionResponseMessage::new()
                     .ephemeral(true)
-                    .embed(err.user_embed()),
+                    .embed(embed.clone()),
             ),
+        )
+        .await
+        .is_err()
+    {
+        let _ = interaction
+            .create_followup(
+                ctx.serenity_context,
+                CreateInteractionResponseFollowup::new()
+                    .ephemeral(true)
+                    .embed(embed),
+            )
+            .await;
+    }
+    Ok(())
+}
+
+async fn component_followup_err(
+    ctx: FrameworkContext<'_, AppState, BotError>,
+    interaction: &ComponentInteraction,
+    err: &BotError,
+) -> Result<(), BotError> {
+    if !err.is_user_facing() {
+        tracing::error!(error = %err, "deferred component handler failed");
+    }
+    let embed = if err.is_user_facing() {
+        err.user_embed()
+    } else {
+        BotError::user_message("Something broke while handling that.").user_embed()
+    };
+    interaction
+        .create_followup(
+            ctx.serenity_context,
+            CreateInteractionResponseFollowup::new()
+                .ephemeral(true)
+                .embed(embed),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn modal_followup_err(
+    ctx: FrameworkContext<'_, AppState, BotError>,
+    modal: &ModalInteraction,
+    err: &BotError,
+) -> Result<(), BotError> {
+    if !err.is_user_facing() {
+        tracing::error!(error = %err, "deferred modal handler failed");
+    }
+    let embed = if err.is_user_facing() {
+        err.user_embed()
+    } else {
+        BotError::user_message("Something broke while handling that.").user_embed()
+    };
+    modal
+        .create_followup(
+            ctx.serenity_context,
+            CreateInteractionResponseFollowup::new()
+                .ephemeral(true)
+                .embed(embed),
         )
         .await?;
     Ok(())

@@ -522,7 +522,11 @@ fn sat(v: i32) -> u8 {
 
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, BotError> {
     let mut bytes = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut bytes,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
     use image::ImageEncoder;
     encoder
         .write_image(
