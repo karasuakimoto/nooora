@@ -67,13 +67,26 @@ async fn run() -> Result<(), BotError> {
         )
         .fetch_one(&state.db)
         .await?;
-        let has_games: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM series WHERE series_name = 'League of Legends')",
+        let gacha_series_count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM series
+            WHERE series_name IN (
+                'Genshin Impact',
+                'Honkai: Star Rail',
+                'Zenless Zone Zero',
+                'Wuthering Waves',
+                'Blue Archive',
+                'Fate/Grand Order',
+                'Arknights',
+                'Azur Lane',
+                'League of Legends'
+            )
+            "#,
         )
         .fetch_one(&state.db)
         .await?;
         let target = (pages as i64) * 300;
-        let need_games = !has_games;
+        let need_games = gacha_series_count < 9;
         let need_anime = anilist_synced < target;
         if need_games || need_anime {
             let db = state.db.clone();

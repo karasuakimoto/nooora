@@ -510,12 +510,20 @@ async fn sync_games_and_pop_culture(
     registry: &mut SeriesRegistry,
     summary: &mut SyncSummary,
 ) {
-    let sources: [(&str, Result<Vec<(String, String, String, &'static str, i32)>, BotError>); 8] = [
+    let sources: Vec<(&str, Result<Vec<(String, String, String, &'static str, i32)>, BotError>)> = vec![
+        ("Genshin Impact", fetch_genshin(http).await),
+        ("Honkai: Star Rail", fetch_honkai_star_rail(http).await),
+        ("Zenless Zone Zero", fetch_zzz(http).await),
+        ("Wuthering Waves", fetch_wuthering_waves(http).await),
+        ("Blue Archive", fetch_blue_archive(http).await),
+        ("Fate/Grand Order", fetch_fgo(http).await),
+        ("Umamusume: Pretty Derby", fetch_umamusume(http).await),
+        ("Arknights", fetch_arknights(http).await),
+        ("Azur Lane", fetch_azur_lane(http).await),
         ("League of Legends", fetch_lol(http).await),
         ("Valorant", fetch_valorant(http).await),
         ("Overwatch", fetch_overwatch(http).await),
         ("Dota 2", fetch_dota2(http).await),
-        ("Honkai: Star Rail", fetch_honkai_star_rail(http).await),
         ("Pokemon", fetch_pokemon(http).await),
         ("Superheroes & Comics", fetch_superheroes(http).await),
         ("Video Game Icons", fetch_wikipedia_game_icons(http).await),
@@ -804,6 +812,380 @@ async fn fetch_honkai_star_rail(
 }
 
 #[derive(Deserialize)]
+struct GenshinResponse {
+    data: Option<GenshinData>,
+}
+
+#[derive(Deserialize)]
+struct GenshinData {
+    items: HashMap<String, GenshinAvatar>,
+}
+
+#[derive(Deserialize)]
+struct GenshinAvatar {
+    name: String,
+    rank: Option<u8>,
+    icon: Option<String>,
+}
+
+async fn fetch_genshin(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let resp: GenshinResponse = http
+        .get("https://gi.yatta.moe/api/v2/en/avatar")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let Some(data) = resp.data else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(data.items.len());
+    for av in data.items.into_values() {
+        let name = av.name.trim().to_string();
+        let Some(icon) = av.icon.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let img = if let Some(suffix) = icon.strip_prefix("UI_AvatarIcon_") {
+            format!("https://gi.yatta.moe/assets/UI/UI_Gacha_AvatarImg_{suffix}.png")
+        } else {
+            format!("https://gi.yatta.moe/assets/UI/{icon}.png")
+        };
+        let (rarity, weight) = match name.as_str() {
+            "Raiden Shogun" | "Furina" | "Hu Tao" | "Zhongli" | "Nahida" | "Arlecchino"
+            | "Neuvillette" | "Mavuika" | "Kazuha" | "Kaedehara Kazuha" => ("3d", 12),
+            _ => match av.rank.unwrap_or(4) {
+                5 => ("shiny", 40),
+                _ => ("rare", 180),
+            },
+        };
+        out.push(("Genshin Impact".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct ZzzAvatar {
+    #[serde(rename = "Name")]
+    name_key: String,
+    #[serde(rename = "Rarity")]
+    rarity: Option<u8>,
+    #[serde(rename = "Image")]
+    image: Option<String>,
+}
+
+async fn fetch_zzz(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let avatars: HashMap<String, ZzzAvatar> = http
+        .get("https://cdn.jsdelivr.net/gh/EnkaNetwork/API-docs@master/store/zzz/avatars.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let locs: HashMap<String, HashMap<String, String>> = http
+        .get("https://cdn.jsdelivr.net/gh/EnkaNetwork/API-docs@master/store/zzz/locs.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let en = locs.get("en");
+
+    let mut out = Vec::with_capacity(avatars.len());
+    for av in avatars.into_values() {
+        let Some(img_path) = av.image.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let display_name = en
+            .and_then(|map| map.get(&av.name_key))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                av.name_key
+                    .rsplit('_')
+                    .next()
+                    .unwrap_or(&av.name_key)
+                    .to_string()
+            });
+        let img = if img_path.starts_with("http") {
+            img_path
+        } else {
+            format!("https://enka.network{img_path}")
+        };
+        let (rarity, weight) = match av.rarity.unwrap_or(3) {
+            4.. => ("shiny", 40),
+            _ => ("rare", 180),
+        };
+        out.push(("Zenless Zone Zero".to_string(), display_name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct WuWaResponse {
+    #[serde(rename = "roleList")]
+    role_list: Vec<WuWaRole>,
+}
+
+#[derive(Deserialize)]
+struct WuWaRole {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "QualityId")]
+    quality_id: Option<u8>,
+    #[serde(rename = "RoleHeadIcon")]
+    icon: Option<String>,
+}
+
+async fn fetch_wuthering_waves(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let resp: WuWaResponse = http
+        .get("https://api-v2.encore.moe/api/en/character")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::with_capacity(resp.role_list.len());
+    for role in resp.role_list {
+        let name = role.name.trim().to_string();
+        if name.is_empty() || name.contains("{PlayerName}") {
+            continue;
+        }
+        let Some(img) = sanitize_image_url(role.icon) else {
+            continue;
+        };
+        let (rarity, weight) = match role.quality_id.unwrap_or(4) {
+            5.. => ("shiny", 40),
+            _ => ("rare", 180),
+        };
+        out.push(("Wuthering Waves".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct BlueArchiveStudent {
+    #[serde(rename = "Id")]
+    id: i64,
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "StarGrade")]
+    star_grade: Option<u8>,
+}
+
+async fn fetch_blue_archive(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let map: HashMap<String, BlueArchiveStudent> = http
+        .get("https://schaledb.com/data/en/students.min.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::with_capacity(map.len());
+    for st in map.into_values() {
+        let name = st.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let img = format!("https://schaledb.com/images/student/portrait/{}.webp", st.id);
+        let (rarity, weight) = match st.star_grade.unwrap_or(2) {
+            3.. => ("shiny", 40),
+            2 => ("rare", 180),
+            _ => ("standard", 1000),
+        };
+        out.push(("Blue Archive".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct FgoServant {
+    id: i64,
+    name: String,
+    rarity: Option<u8>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+async fn fetch_fgo(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let servants: Vec<FgoServant> = http
+        .get("https://api.atlasacademy.io/export/NA/basic_servant.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::with_capacity(servants.len());
+    for sv in servants {
+        if matches!(sv.kind.as_deref(), Some("enemy" | "enemyCollection" | "enemyCollectionDetail")) {
+            continue;
+        }
+        let name = sv.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let img = format!(
+            "https://static.atlasacademy.io/NA/CharaGraph/{0}/{0}a@1.png",
+            sv.id
+        );
+        let (rarity, weight) = match sv.rarity.unwrap_or(3) {
+            5.. => ("shiny", 40),
+            4 => ("rare", 180),
+            _ => ("standard", 1000),
+        };
+        out.push(("Fate/Grand Order".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct UmaCharacter {
+    name_en: Option<String>,
+    thumb_img: Option<String>,
+}
+
+async fn fetch_umamusume(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let list: Vec<UmaCharacter> = http
+        .get("https://umapyoi.net/api/v1/character/list")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::with_capacity(list.len());
+    for uma in list {
+        let Some(name) = uma.name_en.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(img) = sanitize_image_url(uma.thumb_img) else {
+            continue;
+        };
+        let (rarity, weight) = match name.as_str() {
+            "Special Week" | "Silence Suzuka" | "Tokai Teio" | "Gold Ship" | "Oguri Cap"
+            | "Symboli Rudolf" | "Kitasan Black" | "Rice Shower" => ("shiny", 40),
+            _ => ("rare", 180),
+        };
+        out.push(("Umamusume: Pretty Derby".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct ArknightsOperator {
+    name: Option<String>,
+    rarity: Option<String>,
+    profession: Option<String>,
+    #[serde(rename = "isNotObtainable")]
+    is_not_obtainable: Option<bool>,
+}
+
+async fn fetch_arknights(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let map: HashMap<String, ArknightsOperator> = http
+        .get("https://cdn.jsdelivr.net/gh/Kengxxiao/ArknightsGameData_YoStar@main/en_US/gamedata/excel/character_table.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::new();
+    for (id, op) in map {
+        if !id.starts_with("char_") || op.is_not_obtainable.unwrap_or(false) {
+            continue;
+        }
+        if matches!(op.profession.as_deref(), Some("TOKEN" | "TRAP")) {
+            continue;
+        }
+        let Some(name) = op.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let img = format!(
+            "https://cdn.jsdelivr.net/gh/yuanyan3060/ArknightsGameResource@main/portrait/{id}_1.png"
+        );
+        let (rarity, weight) = match op.rarity.as_deref() {
+            Some("TIER_6") => ("shiny", 40),
+            Some("TIER_5") => ("rare", 180),
+            _ => ("standard", 1000),
+        };
+        out.push(("Arknights".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct AzurShip {
+    names: Option<AzurNames>,
+    rarity: Option<String>,
+    skins: Option<Vec<AzurSkin>>,
+}
+
+#[derive(Deserialize)]
+struct AzurNames {
+    en: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AzurSkin {
+    image: Option<String>,
+}
+
+async fn fetch_azur_lane(
+    http: &reqwest::Client,
+) -> Result<Vec<(String, String, String, &'static str, i32)>, BotError> {
+    let ships: Vec<AzurShip> = http
+        .get("https://cdn.jsdelivr.net/gh/AzurAPI/azurapi-js-setup@master/ships.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut out = Vec::with_capacity(ships.len());
+    for ship in ships {
+        let Some(name) = ship
+            .names
+            .and_then(|n| n.en)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let raw_img = ship
+            .skins
+            .and_then(|mut s| s.drain(..).find_map(|sk| sanitize_image_url(sk.image)));
+        let Some(raw_img) = raw_img else {
+            continue;
+        };
+        let img = raw_img.replace(
+            "https://raw.githubusercontent.com/AzurAPI/azurapi-js-setup/master/",
+            "https://cdn.jsdelivr.net/gh/AzurAPI/azurapi-js-setup@master/",
+        );
+        let (rarity, weight) = match ship.rarity.as_deref() {
+            Some("Ultra Rare" | "Decisive") => ("3d", 12),
+            Some("Super Rare" | "Priority") => ("shiny", 40),
+            Some("Elite") => ("rare", 180),
+            _ => ("standard", 1000),
+        };
+        out.push(("Azur Lane".to_string(), name, img, rarity, weight));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
 struct PokeList {
     results: Vec<PokeEntry>,
 }
@@ -1027,7 +1409,72 @@ const GAME_ICONS: &[(&str, &str, &str, &str, i32)] = &[
     ("Trevor Philips", "Trevor Philips", "Grand Theft Auto V", "shiny", 40),
     ("Carl Johnson", "CJ", "Grand Theft Auto: San Andreas", "3d", 12),
     ("Kazuya Mishima", "Kazuya Mishima", "Tekken", "shiny", 40),
+    ("Jin Kazama", "Jin Kazama", "Tekken", "shiny", 40),
+    ("Heihachi Mishima", "Heihachi Mishima", "Tekken", "rare", 180),
     ("Alucard (Castlevania)", "Alucard", "Castlevania", "shiny", 40),
+    // More Persona, Fire Emblem, Xenoblade, Final Fantasy, Soulsborne, Indie & Fighting Icons
+    ("Morgana (Persona)", "Morgana", "Persona 5", "rare", 180),
+    ("Ann Takamaki", "Ann Takamaki", "Persona 5", "rare", 180),
+    ("Makoto Niijima", "Makoto Niijima", "Persona 5", "shiny", 40),
+    ("Futaba Sakura", "Futaba Sakura", "Persona 5", "shiny", 40),
+    ("Goro Akechi", "Goro Akechi", "Persona 5", "shiny", 40),
+    ("Yu Narukami", "Yu Narukami", "Persona 4", "3d", 12),
+    ("Aigis (Persona)", "Aigis", "Persona 3", "shiny", 40),
+    ("Marth (Fire Emblem)", "Marth", "Fire Emblem", "3d", 12),
+    ("Lucina (Fire Emblem)", "Lucina", "Fire Emblem", "shiny", 40),
+    ("Ike (Fire Emblem)", "Ike", "Fire Emblem", "shiny", 40),
+    ("Byleth", "Byleth", "Fire Emblem: Three Houses", "shiny", 40),
+    ("Edelgard von Hresvelg", "Edelgard", "Fire Emblem: Three Houses", "3d", 12),
+    ("Dimitri Alexandre Blaiddyd", "Dimitri", "Fire Emblem: Three Houses", "shiny", 40),
+    ("Chrom (Fire Emblem)", "Chrom", "Fire Emblem", "rare", 180),
+    ("Shulk", "Shulk", "Xenoblade Chronicles", "3d", 12),
+    ("Pyra and Mythra", "Pyra & Mythra", "Xenoblade Chronicles 2", "3d", 12),
+    ("Noctis Lucis Caelum", "Noctis", "Final Fantasy XV", "3d", 12),
+    ("Lightning (Final Fantasy)", "Lightning", "Final Fantasy XIII", "shiny", 40),
+    ("Tidus", "Tidus", "Final Fantasy X", "shiny", 40),
+    ("Yuna (Final Fantasy)", "Yuna", "Final Fantasy X", "shiny", 40),
+    ("Squall Leonhart", "Squall Leonhart", "Final Fantasy VIII", "shiny", 40),
+    ("Vivi Ornitier", "Vivi Ornitier", "Final Fantasy IX", "shiny", 40),
+    ("Zack Fair", "Zack Fair", "Final Fantasy VII", "shiny", 40),
+    ("Vincent Valentine", "Vincent Valentine", "Final Fantasy VII", "shiny", 40),
+    ("Clive Rosfield", "Clive Rosfield", "Final Fantasy XVI", "shiny", 40),
+    ("Ranni the Witch", "Ranni the Witch", "Elden Ring", "3d", 12),
+    ("Solaire of Astora", "Solaire of Astora", "Dark Souls", "shiny", 40),
+    ("Hornet (Hollow Knight)", "Hornet", "Hollow Knight", "shiny", 40),
+    ("Papyrus (Undertale)", "Papyrus", "Undertale", "rare", 180),
+    ("Undyne", "Undyne", "Undertale", "rare", 180),
+    ("Toriel", "Toriel", "Undertale", "rare", 180),
+    ("Cammy", "Cammy", "Street Fighter", "shiny", 40),
+    ("Juri (Street Fighter)", "Juri Han", "Street Fighter", "shiny", 40),
+    ("Guile (Street Fighter)", "Guile", "Street Fighter", "rare", 180),
+    ("Sol Badguy", "Sol Badguy", "Guilty Gear", "shiny", 40),
+    ("Bridget (Guilty Gear)", "Bridget", "Guilty Gear", "shiny", 40),
+    ("Riku (Kingdom Hearts)", "Riku", "Kingdom Hearts", "shiny", 40),
+    ("Roxas (Kingdom Hearts)", "Roxas", "Kingdom Hearts", "shiny", 40),
+    ("Nero (Devil May Cry)", "Nero", "Devil May Cry", "shiny", 40),
+    ("Chris Redfield", "Chris Redfield", "Resident Evil", "shiny", 40),
+    ("Lady Dimitrescu", "Lady Dimitrescu", "Resident Evil", "3d", 12),
+    ("9S (Nier: Automata)", "9S", "NieR: Automata", "shiny", 40),
+    ("A2 (Nier: Automata)", "A2", "NieR: Automata", "shiny", 40),
+    ("Astarion", "Astarion", "Baldur's Gate 3", "3d", 12),
+    ("Shadowheart", "Shadowheart", "Baldur's Gate 3", "3d", 12),
+    ("Karlach", "Karlach", "Baldur's Gate 3", "shiny", 40),
+    ("Johnny Silverhand", "Johnny Silverhand", "Cyberpunk 2077", "3d", 12),
+    ("Freddy Fazbear", "Freddy Fazbear", "Five Nights at Freddy's", "shiny", 40),
+    ("William Afton", "Springtrap", "Five Nights at Freddy's", "shiny", 40),
+    ("Revolver Ocelot", "Revolver Ocelot", "Metal Gear Solid", "shiny", 40),
+    ("Midna", "Midna", "The Legend of Zelda", "shiny", 40),
+    ("Rosalina (Mario)", "Rosalina", "Super Mario", "shiny", 40),
+    ("Princess Daisy", "Princess Daisy", "Super Mario", "rare", 180),
+    ("Toad (Nintendo)", "Toad", "Super Mario", "standard", 1000),
+    ("Amy Rose", "Amy Rose", "Sonic the Hedgehog", "rare", 180),
+    ("Rouge the Bat", "Rouge the Bat", "Sonic the Hedgehog", "rare", 180),
+    ("Metal Sonic", "Metal Sonic", "Sonic the Hedgehog", "shiny", 40),
+    ("Ridley (Metroid)", "Ridley", "Metroid", "shiny", 40),
+    ("King Dedede", "King Dedede", "Kirby", "rare", 180),
+    ("James Sunderland", "James Sunderland", "Silent Hill", "shiny", 40),
+    ("Heather Mason", "Heather Mason", "Silent Hill", "rare", 180),
+    ("Shovel Knight (character)", "Shovel Knight", "Shovel Knight", "rare", 180),
 ];
 
 async fn fetch_wikipedia_game_icons(
