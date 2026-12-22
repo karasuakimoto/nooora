@@ -5,8 +5,36 @@ use crate::error::BotError;
 use crate::state::AppState;
 
 const COMMANDS: &[&str] = &[
-    "k", "nooora", "d", "drop", "cd", "cooldown", "c", "cards", "quest", "series", "trade", "g",
-    "gift", "market", "admin",
+    "k",
+    "nooora",
+    "p",
+    "profile",
+    "me",
+    "d",
+    "drop",
+    "cd",
+    "cooldown",
+    "c",
+    "cards",
+    "i",
+    "inspect",
+    "view",
+    "s",
+    "search",
+    "quest",
+    "daily",
+    "series",
+    "trade",
+    "g",
+    "gift",
+    "market",
+    "cup",
+    "event",
+    "lb",
+    "leaderboard",
+    "top",
+    "help",
+    "admin",
 ];
 
 pub fn strip<'a>(
@@ -17,7 +45,10 @@ pub fn strip<'a>(
     Box::pin(async move {
         let bot_id = data.bot_id();
         let fallback = ctx.cache.current_user().id.get();
-        Ok(prefix_slice(msg.content.as_str(), if bot_id == 0 { fallback } else { bot_id }))
+        Ok(prefix_slice(
+            msg.content.as_str(),
+            if bot_id == 0 { fallback } else { bot_id },
+        ))
     })
 }
 
@@ -80,12 +111,36 @@ mod tests {
     fn strips_short_and_mention_prefixes() {
         assert_eq!(prefix_slice("fk", 42), Some("f"));
         assert_eq!(prefix_slice("  FK", 42), Some("  F"));
+        assert_eq!(prefix_slice("fp", 42), Some("f"));
+        assert_eq!(prefix_slice("fprofile @user", 42), Some("f"));
+        assert_eq!(prefix_slice("fme", 42), Some("f"));
+        assert_eq!(prefix_slice("fdaily", 42), Some("f"));
+        assert_eq!(prefix_slice("fs Frieren", 42), Some("f"));
+        assert_eq!(prefix_slice("fsearch Naruto", 42), Some("f"));
+        assert_eq!(prefix_slice("fi Ab12Cd34", 42), Some("f"));
+        assert_eq!(prefix_slice("finspect Ab12Cd34", 42), Some("f"));
+        assert_eq!(prefix_slice("fview Ab12Cd34", 42), Some("f"));
+        assert_eq!(prefix_slice("fcup", 42), Some("f"));
+        assert_eq!(prefix_slice("fevent", 42), Some("f"));
+        assert_eq!(prefix_slice("flb gold", 42), Some("f"));
+        assert_eq!(prefix_slice("fleaderboard", 42), Some("f"));
+        assert_eq!(prefix_slice("ftop", 42), Some("f"));
+        assert_eq!(prefix_slice("fhelp", 42), Some("f"));
         assert_eq!(prefix_slice("fseries Naruto", 42), Some("f"));
         assert_eq!(prefix_slice("ftrade @user", 42), Some("f"));
         assert_eq!(prefix_slice("<@42> fk", 42), Some("<@42> f"));
         assert_eq!(prefix_slice("<@!42> k", 42), Some("<@!42>"));
         assert_eq!(prefix_slice("<@42>k", 42), Some("<@42>"));
+        assert_eq!(prefix_slice("<@42> profile", 42), Some("<@42>"));
+    }
+
+    #[test]
+    fn ignores_ordinary_english_words_starting_with_f() {
         assert!(prefix_slice("for sale", 42).is_none());
+        assert!(prefix_slice("find me", 42).is_none());
+        assert!(prefix_slice("from here", 42).is_none());
+        assert!(prefix_slice("first place", 42).is_none());
+        assert!(prefix_slice("fast drop", 42).is_none());
         assert!(prefix_slice("hello", 42).is_none());
     }
 }

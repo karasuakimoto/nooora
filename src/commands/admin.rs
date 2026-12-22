@@ -1,9 +1,9 @@
-use poise::serenity_prelude::ButtonStyle;
+use poise::serenity_prelude::{ButtonStyle, CreateEmbedFooter};
 
 use crate::db::guild::{self, GuildRow};
 use crate::error::BotError;
 use crate::ids::snowflake_i64;
-use crate::models::discord_rel;
+use crate::models::{discord_rel, RarityTier};
 use crate::state::{AppState, Context};
 use crate::ui::{self, button, row};
 
@@ -15,10 +15,14 @@ pub async fn series(
     #[rest]
     query: String,
 ) -> Result<(), BotError> {
-    let hits = guild::search_series(&ctx.data().db, &query).await?;
+    let trimmed = query.trim();
+    let hits = guild::search_series(&ctx.data().db, trimmed).await?;
     if hits.is_empty() {
         ctx.send(
-            poise::CreateReply::default().embed(ui::embed("No series", format!("Nothing matched `{query}`."))),
+            poise::CreateReply::default().embed(ui::embed(
+                "📚 No Series Found",
+                format!("Nothing in the catalog matched `{trimmed}`."),
+            )),
         )
         .await?;
         return Ok(());
@@ -27,24 +31,32 @@ pub async fn series(
     for hit in hits.iter().take(5) {
         let roster = guild::roster(&ctx.data().db, &hit.series_id).await?;
         let names = if roster.is_empty() {
-            "_no characters_".to_string()
+            "_no characters cataloged_".to_string()
         } else {
             roster
                 .iter()
                 .take(8)
-                .map(|entry| format!("{} ({})", entry.character_name, entry.rarity_tier))
+                .map(|entry| {
+                    let tier = RarityTier::parse(&entry.rarity_tier);
+                    format!("{} {}", ui::rarity_icon(tier), entry.character_name)
+                })
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join("  ·  ")
         };
+        let pct = (hit.score.clamp(0.0, 1.0) * 100.0).round() as i32;
         blocks.push(format!(
-            "**{}** `{}` · match {:.2}\n{names}",
-            hit.series_name, hit.series_id, hit.score
+            "**{}** `{}` • **{}%** match\n{names}",
+            hit.series_name, hit.series_id, pct
         ));
     }
-    ctx.send(
-        poise::CreateReply::default().embed(ui::embed(format!("Series · {query}"), blocks.join("\n\n"))),
+    let embed = ui::embed(
+        format!("📚 Series Index • {}", ui::trunc(trimmed, 48)),
+        blocks.join("\n\n"),
     )
-    .await?;
+    .footer(CreateEmbedFooter::new(
+        "Tip: Server admins can link & boost a series with /admin series set <id>",
+    ));
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }
 
@@ -79,10 +91,18 @@ async fn render_panel(ctx: Context<'_>) -> Result<(), BotError> {
     let current = describe(ctx.data(), guild_id).await?;
     ctx.send(
         poise::CreateReply::default()
-            .embed(ui::embed("Server admin", current))
+            .embed(ui::embed("🛡️ Server Sanctuary Admin", current))
             .components(vec![row(vec![
-                button(format!("admin:{owner}:series"), "Series", ButtonStyle::Primary),
-                button(format!("admin:{owner}:show"), "Show link", ButtonStyle::Secondary),
+                button(
+                    format!("admin:{owner}:series"),
+                    "Link Series",
+                    ButtonStyle::Primary,
+                ),
+                button(
+                    format!("admin:{owner}:show"),
+                    "Refresh Status",
+                    ButtonStyle::Secondary,
+                ),
             ])]),
     )
     .await?;
@@ -119,12 +139,12 @@ pub async fn set_series(
         ctx.send(
             poise::CreateReply::default()
                 .embed(ui::embed(
-                    "Set series",
-                    "Pass a 6-character id, or press the button and type it.",
+                    "🔗 Link a Server Series",
+                    "Pass a 6-character series ID (look one up with `/series`), or press the button below.",
                 ))
                 .components(vec![row(vec![button(
                     format!("admin:{owner}:set"),
-                    "Enter series id",
+                    "Enter Series ID",
                     ButtonStyle::Primary,
                 )])]),
         )
@@ -161,7 +181,7 @@ async fn render_show(ctx: Context<'_>) -> Result<(), BotError> {
     let guild_id = require_guild(ctx)?;
     ctx.send(
         poise::CreateReply::default().embed(ui::embed(
-            "Linked series",
+            "🔗 Linked Server Series",
             describe(ctx.data(), guild_id).await?,
         )),
     )
@@ -171,19 +191,24 @@ async fn render_show(ctx: Context<'_>) -> Result<(), BotError> {
 
 pub async fn describe(state: &AppState, guild_id: i64) -> Result<String, BotError> {
     match guild::settings(&state.db, guild_id).await? {
-        None => Ok("This server has no linked series.".into()),
+        None => Ok(
+            "This server has no linked series yet.\nLink one with `/admin series set <id>` to boost its drop rate!"
+                .into(),
+        ),
         Some(row) => Ok(settings_text(&row, state)),
     }
 }
 
 pub fn settings_embed(row: &GuildRow) -> poise::serenity_prelude::CreateEmbed {
-    ui::embed(
-        "Series linked",
+    ui::embed_colored(
+        "✨ Server Series Linked",
         format!(
-            "`{}` {}",
+            "Now boosting **{}** (`{}`) at **{:.1}x** drop weight!",
+            row.series_name.as_deref().unwrap_or("Linked Series"),
             row.linked_series_id.as_deref().unwrap_or("-"),
-            row.series_name.as_deref().unwrap_or("")
+            row.series_boost
         ),
+        0x10B9_81,
     )
 }
 
@@ -192,15 +217,15 @@ fn settings_text(row: &GuildRow, state: &AppState) -> String {
         changed + chrono::Duration::seconds(state.config.series_change_cooldown.as_secs() as i64)
     });
     let cooldown = match ready {
-        Some(at) if chrono::Utc::now() < at => format!("Next change {}.", discord_rel(at)),
-        Some(_) => "The cooldown has elapsed.".into(),
-        None => "No change has been recorded yet.".into(),
+        Some(at) if chrono::Utc::now() < at => format!("⏳ Next change allowed {}.", discord_rel(at)),
+        Some(_) => "✅ Cooldown elapsed — ready to change anytime.".into(),
+        None => "✅ Ready to link a series.".into(),
     };
     format!(
-        "Guild `{}`\nLinked series: `{}` {}\nBoost: {}x\n{cooldown}",
+        "**Guild:** `{}`\n**Linked Series:** **{}** (`{}`)\n**Drop Boost:** **{:.1}x**\n{cooldown}",
         row.guild_id,
+        row.series_name.as_deref().unwrap_or("None"),
         row.linked_series_id.as_deref().unwrap_or("none"),
-        row.series_name.as_deref().unwrap_or(""),
         row.series_boost
     )
 }
@@ -211,5 +236,3 @@ pub fn require_guild(ctx: Context<'_>) -> Result<i64, BotError> {
         .ok_or_else(|| BotError::user_message("use this command in a server"))?;
     snowflake_i64(guild.get())
 }
-
-

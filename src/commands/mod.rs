@@ -4,6 +4,7 @@ pub mod drop;
 pub mod economy;
 pub mod hub;
 pub mod quests;
+pub mod social;
 
 use crate::error::BotError;
 use crate::state::{AppState, Context};
@@ -11,13 +12,21 @@ use crate::state::{AppState, Context};
 pub fn all() -> Vec<poise::Command<AppState, BotError>> {
     vec![
         hub::nooora(),
+        hub::profile(),
+        hub::help(),
         drop::drop(),
         drop::cooldown(),
         collection::cards(),
+        collection::inspect(),
+        collection::search(),
         quests::quest(),
+        quests::daily(),
         economy::trade(),
         economy::gift(),
         economy::market(),
+        social::cup(),
+        social::event(),
+        social::leaderboard(),
         admin::series(),
         admin::admin(),
     ]

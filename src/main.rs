@@ -36,8 +36,8 @@ async fn main() {
 
 async fn run() -> Result<(), BotError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("sync" | "sync-anilist")) {
-        return run_sync_cli(&args[1..]).await;
+    if let Some(cmd @ ("sync" | "sync-anilist")) = args.first().map(String::as_str) {
+        return run_sync_cli(cmd, &args[1..]).await;
     }
 
     let config = config::Config::from_env()?;
@@ -54,16 +54,29 @@ async fn run() -> Result<(), BotError> {
     )
     .fetch_one(&state.db)
     .await?;
-    let pages = if state.config.sync_pages > 0 {
-        state.config.sync_pages
-    } else if with_art < 100 {
-        20
-    } else {
-        0
-    };
-    if pages > 0 {
-        let anilist_synced: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM card_templates WHERE anilist_character_id IS NOT NULL AND base_image_url IS NOT NULL",
+    let any_configured = state.config.sync_pages > 0
+        || state.config.sync_manga_pages > 0
+        || state.config.sync_vndb_pages > 0
+        || state.config.sync_shikimori_pages > 0
+        || with_art < 100;
+    if any_configured {
+        let anime_synced: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM card_templates WHERE source = 'anilist' AND base_image_url IS NOT NULL AND base_image_url <> ''",
+        )
+        .fetch_one(&state.db)
+        .await?;
+        let manga_synced: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM card_templates WHERE source = 'anilist_manga' AND base_image_url IS NOT NULL AND base_image_url <> ''",
+        )
+        .fetch_one(&state.db)
+        .await?;
+        let vndb_synced: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM card_templates WHERE source = 'vndb' AND base_image_url IS NOT NULL AND base_image_url <> ''",
+        )
+        .fetch_one(&state.db)
+        .await?;
+        let shikimori_synced: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM card_templates WHERE source = 'shikimori' AND base_image_url IS NOT NULL AND base_image_url <> ''",
         )
         .fetch_one(&state.db)
         .await?;
@@ -77,6 +90,7 @@ async fn run() -> Result<(), BotError> {
                 'Wuthering Waves',
                 'Blue Archive',
                 'Fate/Grand Order',
+                'Granblue Fantasy',
                 'Arknights',
                 'Azur Lane',
                 'League of Legends'
@@ -85,19 +99,40 @@ async fn run() -> Result<(), BotError> {
         )
         .fetch_one(&state.db)
         .await?;
-        let target = (pages as i64) * 300;
-        let need_games = gacha_series_count < 9;
-        let need_anime = anilist_synced < target;
-        if need_games || need_anime {
+
+        let target_anime_pages = if state.config.sync_pages > 0 {
+            state.config.sync_pages
+        } else {
+            20
+        };
+        let target_manga_pages = if state.config.sync_manga_pages > 0 {
+            state.config.sync_manga_pages
+        } else {
+            10
+        };
+        let target_vndb_pages = if state.config.sync_vndb_pages > 0 {
+            state.config.sync_vndb_pages
+        } else {
+            15
+        };
+        let target_shikimori_pages = if state.config.sync_shikimori_pages > 0 {
+            state.config.sync_shikimori_pages
+        } else {
+            5
+        };
+
+        let opts = sync::SyncOptions::from_startup_config(
+            &state.config,
+            with_art,
+            gacha_series_count < 10,
+            anime_synced < (target_anime_pages as i64) * 300,
+            manga_synced < (target_manga_pages as i64) * 200,
+            vndb_synced < (target_vndb_pages as i64) * 25,
+            shikimori_synced < (target_shikimori_pages as i64) * 100,
+        )?;
+        if opts.any_source_enabled() {
             let db = state.db.clone();
             background_sync = Some(tokio::spawn(async move {
-                let opts = sync::SyncOptions {
-                    start_page: 1,
-                    max_pages: Some(pages),
-                    delay_ms: 850,
-                    include_games: need_games,
-                    include_anime: need_anime,
-                };
                 if let Err(err) = sync::run_catalog_sync(&db, opts).await {
                     tracing::warn!(error = %err, "background catalog sync stopped");
                 }
@@ -187,8 +222,12 @@ async fn run() -> Result<(), BotError> {
     Ok(())
 }
 
-async fn run_sync_cli(args: &[String]) -> Result<(), BotError> {
-    let options = sync::SyncOptions::parse_cli(args)?;
+async fn run_sync_cli(command: &str, args: &[String]) -> Result<(), BotError> {
+    let options = sync::SyncOptions::parse_cli_for_command(command, args)?;
+    if options.show_help {
+        println!("{}", sync::usage_text());
+        return Ok(());
+    }
     let database_url = config::Config::database_url_from_env()?;
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
@@ -201,8 +240,17 @@ async fn run_sync_cli(args: &[String]) -> Result<(), BotError> {
     let summary = sync::run_catalog_sync(&db, options).await?;
     tracing::info!(
         pages = summary.pages_fetched,
+        manga_pages = summary.manga_pages,
+        deep_char_pages = summary.deep_char_pages,
+        vndb_pages = summary.vndb_pages,
+        shikimori_pages = summary.shikimori_pages,
         series = summary.series_touched,
         game_characters = summary.game_characters_upserted,
+        gbf_characters = summary.gbf_characters_upserted,
+        anilist_anime = summary.anilist_anime_upserted,
+        anilist_manga = summary.anilist_manga_upserted,
+        shikimori_characters = summary.shikimori_upserted,
+        vndb_characters = summary.vndb_upserted,
         characters = summary.characters_upserted,
         pruned_unpictured = summary.pruned_unpictured,
         skipped = summary.skipped,
@@ -216,7 +264,7 @@ async fn log_catalog(state: &AppState) -> Result<(), BotError> {
         .fetch_one(&state.db)
         .await?;
     let with_art: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM card_templates WHERE base_image_url IS NOT NULL",
+        "SELECT COUNT(*) FROM card_templates WHERE base_image_url IS NOT NULL AND base_image_url <> ''",
     )
     .fetch_one(&state.db)
     .await?;
@@ -226,10 +274,20 @@ async fn log_catalog(state: &AppState) -> Result<(), BotError> {
     let cosmetics: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cosmetics")
         .fetch_one(&state.db)
         .await?;
-    tracing::info!(templates, with_art, series, cosmetics, "catalog ready");
+    let by_source: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT source, COUNT(*) FROM card_templates WHERE base_image_url IS NOT NULL AND base_image_url <> '' GROUP BY source ORDER BY COUNT(*) DESC",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let breakdown = by_source
+        .into_iter()
+        .map(|(src, cnt)| format!("{src}={cnt}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(templates, with_art, series, cosmetics, sources = %breakdown, "catalog ready");
     if with_art == 0 {
         tracing::info!(
-            "tip: run `nooora sync --all` (or `--pages 20`) or set NOOORA_SYNC_PAGES to import AniList anime characters and artwork"
+            "tip: run `nooora sync --all` (or `nooora sync --help`) to import anime, manga, VNDB, Shikimori & game characters with artwork"
         );
     }
     if cosmetics < 12_000 {

@@ -46,6 +46,7 @@ pub struct ListingRow {
     pub cosmetic_id: Option<String>,
     pub price_gold: i64,
     pub label: Option<String>,
+    pub rarity_tier: Option<String>,
 }
 
 pub async fn create_trade(
@@ -389,15 +390,17 @@ pub async fn gift(
 }
 
 pub async fn market_page(pool: &PgPool, page: i64) -> Result<(Vec<ListingRow>, i64), BotError> {
-    let page = page.max(0);
     let total: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM market_listings WHERE status = 'active'")
             .fetch_one(pool)
             .await?;
+    let total_pages = ((total.max(1) + 4) / 5).max(1);
+    let page = page.clamp(0, total_pages - 1);
     let rows = sqlx::query_as::<_, ListingRow>(
         r#"
         SELECT l.listing_id, l.seller_id, l.kind, l.card_uid, l.cosmetic_id, l.price_gold,
-               COALESCE(t.character_name, c.name) AS label
+               COALESCE(t.character_name, c.name) AS label,
+               COALESCE(t.rarity_tier, c.rarity) AS rarity_tier
         FROM market_listings l
         LEFT JOIN card_instances i ON i.card_uid = l.card_uid
         LEFT JOIN card_templates t ON t.template_id = i.template_id
@@ -632,6 +635,7 @@ pub async fn cancel_listing(
             cosmetic_id,
             price_gold: price,
             label: None,
+            rarity_tier: None,
         })
     })
     .await
@@ -752,6 +756,7 @@ pub async fn buy_listing(
             cosmetic_id,
             price_gold: price,
             label: None,
+            rarity_tier: None,
         })
     })
     .await

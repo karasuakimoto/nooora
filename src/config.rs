@@ -21,6 +21,12 @@ pub struct Config {
     pub drop_ttl: Duration,
     pub daily_gold: i64,
     pub sync_pages: u32,
+    pub sync_manga_pages: u32,
+    pub sync_vndb_pages: u32,
+    pub sync_shikimori_pages: u32,
+    pub sync_deep_chars: bool,
+    pub sync_delay_ms: u64,
+    pub sync_sources: Option<String>,
 }
 
 impl Config {
@@ -63,6 +69,18 @@ impl Config {
             drop_ttl: Duration::from_secs(env_u64("NOOORA_DROP_TTL_SECS", 180).max(30)),
             daily_gold: env_i64("NOOORA_DAILY_GOLD", 4).max(1),
             sync_pages: env_u64("NOOORA_SYNC_PAGES", 0).min(u32::MAX as u64) as u32,
+            sync_manga_pages: env_u64("NOOORA_SYNC_MANGA_PAGES", 0).min(u32::MAX as u64) as u32,
+            sync_vndb_pages: env_u64("NOOORA_SYNC_VNDB_PAGES", 0).min(u32::MAX as u64) as u32,
+            sync_shikimori_pages: env_u64("NOOORA_SYNC_SHIKIMORI_PAGES", 0).min(u32::MAX as u64)
+                as u32,
+            sync_deep_chars: env::var("NOOORA_SYNC_DEEP_CHARS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            sync_delay_ms: env_u64("NOOORA_SYNC_DELAY_MS", 2_100),
+            sync_sources: env::var("NOOORA_SYNC_SOURCES")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         })
     }
 }

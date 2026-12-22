@@ -34,6 +34,8 @@ pub struct ClaimedCard {
     pub print_number: i32,
     pub character_name: String,
     pub series_name: String,
+    pub series_id: String,
+    pub rarity_tier: String,
 }
 
 pub async fn open_drop(
@@ -280,6 +282,8 @@ pub async fn claim_slot(
         print_number,
         character_name: template.character_name,
         series_name: template.series_name,
+        series_id: template.series_id,
+        rarity_tier: template.rarity_tier,
     })
 }
 
@@ -290,24 +294,31 @@ async fn roll_three(
     event_series: Option<&str>,
     event_boost: f64,
 ) -> Result<Vec<TemplateRow>, BotError> {
-    // Efraimidis-Spirakis exponential keys: taking the top 3 in one query
-    // gives exact weighted sampling without replacement in a single scan.
+    // Efraimidis-Spirakis exponential keys: pick the top 3 template_ids via a narrow
+    // index-only scan over card_templates_roll_idx, then join full row columns for just 3 rows.
     // Prefer cards with real artwork so drops always display character pictures.
     let picked = sqlx::query_as::<_, TemplateRow>(
         r#"
-        SELECT template_id, character_name, series_id, series_name, base_image_url, rarity_tier, weight
-        FROM card_templates
-        WHERE base_image_url IS NOT NULL AND base_image_url <> ''
-        ORDER BY -ln(GREATEST(random(), 1e-12)) / GREATEST(
-            LEAST(
-                weight::float8
-                    * CASE WHEN $1::text IS NOT NULL AND series_id = $1 THEN $2 ELSE 1 END
-                    * CASE WHEN $3::text IS NOT NULL AND series_id = $3 THEN $4 ELSE 1 END,
-                weight::float8 * 9
-            ),
-            0.000001
+        WITH picked AS (
+            SELECT template_id,
+                   -ln(GREATEST(random(), 1e-12)) / GREATEST(
+                       LEAST(
+                           weight::float8
+                               * CASE WHEN $1::text IS NOT NULL AND series_id = $1 THEN $2 ELSE 1 END
+                               * CASE WHEN $3::text IS NOT NULL AND series_id = $3 THEN $4 ELSE 1 END,
+                           weight::float8 * 9
+                       ),
+                       0.000001
+                   ) AS roll_key
+            FROM card_templates
+            WHERE base_image_url IS NOT NULL AND base_image_url <> ''
+            ORDER BY roll_key
+            LIMIT 3
         )
-        LIMIT 3
+        SELECT t.template_id, t.character_name, t.series_id, t.series_name, t.base_image_url, t.rarity_tier, t.weight
+        FROM picked p
+        JOIN card_templates t ON t.template_id = p.template_id
+        ORDER BY p.roll_key
         "#,
     )
     .bind(guild_series)

@@ -30,7 +30,7 @@ pub async fn search_series(pool: &PgPool, query: &str) -> Result<Vec<SeriesHit>,
     let pattern = like_pattern(trimmed);
     let trgm = sqlx::query_as::<_, SeriesHit>(
         r#"
-        SELECT series_id, series_name, similarity(series_name, $1) AS score
+        SELECT series_id, series_name, similarity(series_name, $1)::float8 AS score
         FROM series
         WHERE series_id = $2
            OR series_name ILIKE $3 ESCAPE '\'
@@ -50,7 +50,7 @@ pub async fn search_series(pool: &PgPool, query: &str) -> Result<Vec<SeriesHit>,
             sqlx::query_as::<_, SeriesHit>(
                 r#"
                 SELECT series_id, series_name,
-                       CASE WHEN series_id = $2 THEN 1 ELSE 0.5 END AS score
+                       CASE WHEN series_id = $2 THEN 1.0::float8 ELSE 0.5::float8 END AS score
                 FROM series
                 WHERE series_id = $2 OR series_name ILIKE $3 ESCAPE '\'
                 ORDER BY score DESC, series_name

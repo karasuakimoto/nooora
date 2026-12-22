@@ -9,6 +9,7 @@ pub mod cards;
 pub mod cup;
 pub mod drops;
 pub mod economy;
+pub mod events;
 pub mod guild;
 pub mod quests;
 pub mod users;

@@ -1,8 +1,11 @@
 use chrono::{DateTime, Utc};
-use poise::serenity_prelude::{Colour, CreateEmbed};
+use poise::serenity_prelude::CreateEmbed;
 use std::time::Duration;
 
 pub const EMBED_COLOR: u32 = 0x8B5C_F6;
+const COLOR_AMBER: u32 = 0xF59E_0B;
+const COLOR_ROSE: u32 = 0xE11D_48;
+const COLOR_CRIMSON: u32 = 0xDC26_26;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BotError {
@@ -53,42 +56,40 @@ impl BotError {
 
     pub fn user_text(&self) -> String {
         match self {
-            Self::TradeGate { have, need } => format!(
-                "Economy actions unlock at **{need}** drops. Progress: **{have}/{need}**."
-            ),
-            Self::Charge { kind, ready_at } => format!(
-                "No {kind} charges left. Next charge <t:{}:R>.",
-                ready_at.timestamp()
-            ),
-            Self::RateLimited { retry_after } => {
+            Self::TradeGate { have, need } => {
+                let bar = crate::ui::progress_bar(*have as i64, *need as i64, 10);
                 format!(
-                    "Slow down. Try again in {}s.",
-                    retry_after.as_secs().max(1)
+                    "Economy desks unlock at **{need}** drops.\n`{bar}` **{have}/{need}** drops completed."
                 )
             }
+            Self::Charge { kind, ready_at } => format!(
+                "No **{kind}** charges remaining. Next charge restores <t:{}:R>.",
+                ready_at.timestamp()
+            ),
+            Self::RateLimited { retry_after } => format!(
+                "Channeling too quickly — try again in **{}s**.",
+                retry_after.as_secs().max(1)
+            ),
             Self::User(msg) => msg.clone(),
-            Self::NotYourMenu => "This menu belongs to someone else.".to_string(),
-            Self::SlotTaken => "Someone else already grabbed that card.".to_string(),
-            Self::DropExpired => "This drop has expired.".to_string(),
+            Self::NotYourMenu => "This arcane menu belongs to another collector.".to_string(),
+            Self::SlotTaken => "Another collector already claimed that card.".to_string(),
+            Self::DropExpired => "This card drop has faded back into the aether.".to_string(),
             other => format!("Something broke while handling that. ({other})"),
         }
     }
 
     pub fn user_embed(&self) -> CreateEmbed {
-        let title = match self {
-            Self::TradeGate { .. } => "Drops required",
-            Self::Charge { .. } => "Recharging",
-            Self::RateLimited { .. } => "Slow down",
-            Self::NotYourMenu => "Not your menu",
-            Self::SlotTaken => "Too late",
-            Self::DropExpired => "Drop closed",
-            Self::User(_) => "Nooora",
-            _ => "Error",
+        let (title, color) = match self {
+            Self::TradeGate { .. } => ("🔒 Economy Locked", COLOR_AMBER),
+            Self::Charge { .. } => ("⏳ Recharging", COLOR_AMBER),
+            Self::RateLimited { .. } => ("⚡ Slow Down", COLOR_AMBER),
+            Self::NotYourMenu => ("🚫 Not Your Menu", COLOR_ROSE),
+            Self::SlotTaken => ("⚔️ Too Late", COLOR_ROSE),
+            Self::DropExpired => ("⌛ Drop Expired", COLOR_ROSE),
+            Self::User(_) => ("✦ Nooora", EMBED_COLOR),
+            _ => ("⚠️ Arcane Fault", COLOR_CRIMSON),
         };
-        CreateEmbed::new()
-            .title(title)
-            .description(self.user_text())
-            .color(Colour::new(EMBED_COLOR))
+        crate::ui::embed_colored(title, self.user_text(), color)
     }
 }
 
